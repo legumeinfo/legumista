@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import urllib.error
@@ -515,11 +516,29 @@ def _read_paper(args):
 
 
 # --- NCBI Datasets CLI (genomes/taxonomy/genes) ------------------------------
+def _exec(argv: list, stdin: bytes = None, timeout: int = 90) -> subprocess.CompletedProcess:
+    """`subprocess.run` for the NCBI CLIs, with two differences that matter for EDirect.
+
+    stdin is /dev/null unless bytes are piped: EDirect `cat`s a non-terminal stdin, and
+    the inherited one is the MCP client's pipe under stdio. And the CLI runs in its own
+    process group, killed whole on timeout: EDirect is bash running curl loops, and
+    killing only the script leaves them fetching (and holding our output pipe)."""
+    p = subprocess.Popen(argv, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         start_new_session=True)
+    try:
+        out, err = p.communicate(stdin, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        raise
+    return subprocess.CompletedProcess(argv, p.returncode, out, err)
+
+
 def _run_cli(argv: list, stdin: bytes = None, timeout: int = 90) -> str:
     """Run a local CLI (no shell — argv list) and return capped stdout, or an error."""
     try:
-        p = subprocess.run(argv, input=stdin, capture_output=True,
-                           timeout=timeout, check=False)
+        p = _exec(argv, stdin, timeout)
     except FileNotFoundError:
         return f"error: '{argv[0]}' is not installed on this machine."
     except subprocess.TimeoutExpired:
@@ -537,8 +556,7 @@ def _cli_raw(argv: list, stdin: bytes = None, timeout: int = 120):
     if shutil.which(argv[0]) is None:
         return None, f"__missing__{argv[0]}"
     try:
-        p = subprocess.run(argv, input=stdin, capture_output=True,
-                           timeout=timeout, check=False)
+        p = _exec(argv, stdin, timeout)
     except subprocess.TimeoutExpired:
         return None, f"error: '{argv[0]}' timed out after {timeout}s."
     out = p.stdout.decode("utf-8", "replace")
@@ -649,7 +667,7 @@ def _sra_runs(args) -> str:
     # esearch prints an ENTREZ_DIRECT envelope whose <Count> is the total hit count.
     found = re.search(rb"<Count>(\d+)</Count>", search or b"")
     total = int(found.group(1)) if found else None
-    out, err = _cli_raw(["efetch", "-format", "runinfo", "-stop", str(retmax)],
+    out, err = _cli_raw(["efetch", "-format", "runinfo", *_edirect_slice(retmax)],
                         stdin=search)
     if err:
         if err.startswith("__missing__"):
@@ -686,12 +704,19 @@ def _cli_raw_bytes(argv: list, timeout: int = 60):
         return ("error: NCBI EDirect is not installed. See "
                 "https://www.ncbi.nlm.nih.gov/books/NBK179288/")
     try:
-        p = subprocess.run(argv, capture_output=True, timeout=timeout, check=False)
+        p = _exec(argv, timeout=timeout)
     except subprocess.TimeoutExpired:
         return f"error: '{argv[0]}' timed out after {timeout}s."
     if p.returncode != 0 and not p.stdout.strip():
         return f"[{argv[0]} exit {p.returncode}] {p.stderr.decode('utf-8','replace').strip()}"
     return p.stdout
+
+
+def _edirect_slice(retmax: int) -> list:
+    """efetch/esummary flags for the first `retmax` records. Both bounds, always: with
+    `-stop` alone, EDirect's LimitUidList (through 26.4 at least) keeps every UID, and a
+    broad SRA query then fetches tens of thousands of records, 5 per request."""
+    return ["-start", "1", "-stop", str(retmax)]
 
 
 # --- NCBI EDirect (Entrez: esearch → esummary/efetch) ------------------------
@@ -710,11 +735,13 @@ def _edirect(args) -> str:
         return ("error: NCBI EDirect is not installed. See "
                 "https://www.ncbi.nlm.nih.gov/books/NBK179288/")
     retmax = min(int(args.get("retmax") or 20), 200)
-    search = subprocess.run(["esearch", "-db", db, "-query", query],
-                            capture_output=True, timeout=60, check=False)
+    try:
+        search = _exec(["esearch", "-db", db, "-query", query], timeout=60)
+    except subprocess.TimeoutExpired:
+        return "error: 'esearch' timed out after 60s."
     if search.returncode != 0:
         return f"[esearch exit {search.returncode}] {search.stderr.decode('utf-8','replace').strip()}"
-    fetch_argv = [action, "-stop", str(retmax)]
+    fetch_argv = [action, *_edirect_slice(retmax)]
     if action == "efetch" and args.get("format"):
         fetch_argv += ["-format", str(args["format"])]
     return _run_cli(fetch_argv, stdin=search.stdout)

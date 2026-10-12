@@ -5,6 +5,12 @@ No network: every HTTP/PDF entry point is stubbed.
 The guard is tested here because this is where it lives, but its consumer is now
 tools_pysam: every local path handed to samtools/bcftools/tabix passes through it."""
 import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
 
 import config
 from legumista_agent import tools_native as N
@@ -429,6 +435,54 @@ def test_sra_runs_reports_the_search_total_beside_the_rows_shown(monkeypatch):
     out = N._sra_runs({"query": "Glycine max"})
     assert out.startswith("20 SRA run(s) for 'Glycine max' (the search matched 1,234 SRA "
                           "record(s)")
+
+
+def test_sra_runs_and_edirect_pass_efetch_both_bounds(monkeypatch):
+    """`-stop N` alone makes EDirect keep every UID: a Glycine max query then fetched
+    74,064 records' runinfo, 5 per request, and every client timed out."""
+    calls = []
+    monkeypatch.setattr(N, "_cli_raw_bytes", lambda argv, timeout=60: b"<Count>9</Count>")
+    monkeypatch.setattr(N, "_cli_raw", lambda argv, stdin=None, timeout=120:
+                        (calls.append(argv), ("", None))[1])
+    N._sra_runs({"query": "Glycine max", "retmax": 30})
+    monkeypatch.setattr(N.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(N, "_exec", lambda argv, stdin=None, timeout=90:
+                        (calls.append(argv), subprocess.CompletedProcess(argv, 0, b"", b""))[1])
+    for action in ("esummary", "efetch"):
+        N._edirect({"db": "sra", "query": "Glycine max", "action": action, "retmax": 30})
+    fetches = [argv for argv in calls if argv[0] != "esearch"]
+    assert len(fetches) == 3
+    for argv in fetches:
+        assert argv[argv.index("-start") + 1] == "1" and argv[argv.index("-stop") + 1] == "30"
+
+
+def test_cli_children_get_no_stdin():
+    """EDirect `cat`s a non-terminal stdin; under stdio the inherited one is the MCP pipe."""
+    p = N._exec([sys.executable, "-c", "import sys; print(repr(sys.stdin.read()))"],
+                timeout=10)
+    assert p.stdout.strip() == b"''"
+
+
+def test_a_cli_timeout_kills_the_whole_process_group(tmp_path):
+    """Killing only the script would leave its children running and holding the pipe,
+    so the call would wait them out regardless of the timeout."""
+    pidfile = tmp_path / "pid"
+    start = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        N._exec(["sh", "-c", f"sleep 30 & echo $! > {pidfile}; wait"], timeout=1)
+    assert time.monotonic() - start < 10
+    child = pidfile.read_text().strip()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            state = Path(f"/proc/{child}/stat").read_text().split(")")[-1].split()[0]
+        except FileNotFoundError:
+            break
+        if state == "Z":
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail(f"the backgrounded child {child} outlived the timeout")
 
 
 def test_openalex_by_doi_says_when_crossref_could_not_check(monkeypatch):

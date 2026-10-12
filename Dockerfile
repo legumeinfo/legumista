@@ -56,9 +56,8 @@ LABEL io.modelcontextprotocol.server.name="io.github.legumeinfo/legumista"
 ENV PYTHONUNBUFFERED=1
 
 # Optional: an NCBI API key raises the Entrez rate limit from 3 to 10 requests/second.
-# EDirect picks it up from the environment. Without one, broad `sra_runs`/`edirect`
-# queries are throttled upstream and can exceed the tools' own 120 s timeout — that is
-# NCBI, not this image. Pass at run time:  docker run -e NCBI_API_KEY=... legumista
+# EDirect picks it up from the environment. Pass at run time:
+#   docker run -e NCBI_API_KEY=... legumista
 #   https://ncbiinsights.ncbi.nlm.nih.gov/2017/11/02/new-api-keys-for-the-e-utilities/
 
 # ca-certificates: htslib's vendored libcurl needs a CA bundle to read https:// genomics
