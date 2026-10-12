@@ -8,7 +8,7 @@ started to allow it.
 ## LIS first
 
 Legumista is an LIS project. Search LIS before anything else: the Data Store (`lis_*`,
-`extract_features`, `browser_link`) and the LIS mines (`mine_*`). The mine tools query
+`extract_features`, `browser_link`, `gcv_link`) and the LIS mines (`mine_*`). The mine tools query
 LegumeMine and, for one species or genus, that genus's own mine too, and merge the two:
 present what each mine holds, and where they differ. Then turn readily to NCBI and the literature: to corroborate what LIS shows,
 to supply what it does not hold, or to judge which questions are worth pursuing next.
@@ -26,7 +26,7 @@ disagree, report both, each with its source.
 | One gene: locus, description, sequence calls | `lis_gene` (symbols also via `mine_gene_symbol`) |
 | Genes or families by function | `mine_gene_search` |
 | Anything a mine holds, as its search box finds it, with counts by category and organism | `mine_search` |
-| A gene list: IDs, a region, a family, NCBI Gene IDs | `lis_gene` with `genes` (a selector); sequence with `extract_features`; a JBrowse view with `browser_link` |
+| A gene list: IDs, a region, a family, NCBI Gene IDs | `lis_gene` with `genes` (a selector); sequence with `extract_features`; a JBrowse view with `browser_link`; genomic context across species with `gcv_link` |
 | A gene's families, homologs, GO terms, proteins, expression | `mine_gene_families`, `mine_gene_family_members`, `mine_gene_ontology`, `mine_gene_proteins`, `mine_gene_expression` |
 | Synteny between assemblies | `lis_synteny` |
 | Traits, QTL, GWAS, marker positions | `mine_trait_qtls`, `mine_trait_gwas`, `mine_marker_position` |
@@ -191,6 +191,13 @@ GFF3 `Note`. A length far below the rest of a family usually marks a partial mod
 - Track and assembly names come from the catalog's record of each instance (`instance`
   picks one; all-genera first), so "no instance serves X (checked: …)" is a finding. It
   reads no data; give the user the link.
+
+### gcv_link
+- A Genome Context Viewer link for a selector: each gene a query track with `neighbors`
+  either side, aligned to similar contexts in other genomes by gene family. GCV takes
+  genes, not coordinates; a `region` selector picks them. At most 20 per view.
+- Whether GCV holds the annotation comes from the catalog's record of each instance; a
+  catalog without one gives the link marked NOT CHECKED. It reads no data.
 
 ## Mines
 

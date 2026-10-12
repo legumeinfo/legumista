@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`browser_link` — links into LIS's hosted JBrowse 2 instances.
+"""`browser_link` and `gcv_link` — links into LIS's hosted JBrowse 2 and GCV.
 
 Builds a URL and nothing else: it writes nothing, serves nothing, fetches no sequence.
 LIS assembly names are genome prefixes (`glyma.Wm82.gnm4`) and contig names carry the
@@ -29,6 +29,18 @@ What the deployed builds accept (read from their bundles, 2026-10-05): `assembly
 One known defect is worked around: a gene-model GFF3 published with only a CSI index is
 added as a session track with its CSI when the instance's config names a `.tbi` (or,
 without placements, whenever the GFF3 is CSI-only).
+
+`gcv_link` — links into LIS's Genome Context Viewer (GCV), the same way. GCV opens genes,
+not coordinates: `/gene;<source>=<id>,<id>?neighbors=N` makes each gene a query track
+with N genes either side, and its names are LIS's full gene IDs, exactly what a selector
+returns. Which annotations an instance holds comes from the catalog when it records it:
+
+    "gcv_instances": {"lis": {"url", "source", "status": "ok" | "unavailable"}}
+    collection["gcv"] = [{"instance", "source"}]      # on each annotation it holds
+
+File names cannot predict it (GCV's loader reads a `gcv_genes.gff3.gz` that few
+annotations publish, yet the instance holds more), so without placements the link is
+built anyway and every reply says membership was NOT CHECKED.
 """
 import json
 import os
@@ -52,6 +64,11 @@ WINDOW_BP = 2_000_000
 PAD_BP = 1000
 _TRACK_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,200}$")
 _GENE_MODELS = ".gene_models_main.gff3.gz"
+
+GCV_URL = os.environ.get("LEGUMISTA_GCV_URL", "https://gcv.legumeinfo.org/")
+GCV_SOURCE = os.environ.get("LEGUMISTA_GCV_SOURCE", "lis")
+MAX_GCV_GENES = 20
+MAX_NEIGHBORS = 100
 
 
 def _assembly_of(record):
@@ -390,6 +407,111 @@ def _browser_link(args):  # noqa: C901 - one branch per input form and view
     return "\n".join(lines)
 
 
+# --- GCV --------------------------------------------------------------------------------
+def _gcv_instances(ctl):
+    """{instance_id: {"url", "source", "status", ...}}, or None when the catalog predates
+    GCV placements."""
+    found = (ctl.document.get("gcv_instances") if ctl is not None else None)
+    return found if isinstance(found, dict) and found else None
+
+
+def _gcv_placements(record, instance=None):
+    places = [p for p in record.get("gcv") or [] if isinstance(p, dict)]
+    return [p for p in places if instance is None or p.get("instance") == instance]
+
+
+def _choose_gcv(instances, record, explicit):
+    """(instance_id, "") or (None, reason), keeping "does not hold it" (a finding) apart
+    from "was unavailable" (unchecked), as _choose_instance does for JBrowse."""
+    ok = {i for i, meta in instances.items() if (meta or {}).get("status") == "ok"}
+    down = sorted(set(instances) - ok)
+    holding = {p.get("instance") for p in _gcv_placements(record)} & ok
+    annotation = record["id"]
+    if explicit:
+        if explicit not in instances:
+            return None, (f"no GCV instance {explicit!r}; the catalog knows "
+                          f"{', '.join(sorted(instances))}.")
+        if explicit in down:
+            return None, (f"{explicit} was unavailable when the catalog was built, so "
+                          f"whether it holds {annotation} was NOT CHECKED.")
+        if explicit not in holding:
+            return None, (f"{explicit} does not hold {annotation}"
+                          + (f"; {', '.join(sorted(holding))} does" if holding else "") + ".")
+        return explicit, ""
+    if not holding:
+        checked = ", ".join(sorted(ok)) or "none"
+        reason = f"no GCV instance holds {annotation} (checked: {checked})"
+        if down:
+            reason += (f"; NOT CHECKED: {', '.join(down)} (unavailable when the catalog "
+                       "was built), so it may be held there")
+        return None, reason + "."
+    return sorted(holding)[0], ""
+
+
+def _gcv_url(base, source, gene_ids, neighbors):
+    quote = urllib.parse.quote
+    url = (base.rstrip("/") + "/gene;" + quote(source, safe="") + "="
+           + ",".join(quote(g, safe="") for g in gene_ids))
+    return url + (f"?neighbors={neighbors}" if neighbors else "")
+
+
+def _gcv_link(args):
+    ctl = controller()
+    if not args.get("genes"):
+        return fail("pass 'genes', a selector. GCV opens genes, not coordinates; "
+                    "{\"region\": ...} selects the genes in one.")
+    neighbors = args.get("neighbors")
+    if neighbors is not None:
+        if isinstance(neighbors, bool) or not isinstance(neighbors, int) \
+                or not 1 <= neighbors <= MAX_NEIGHBORS:
+            return fail(f"'neighbors' must be a whole number from 1 to {MAX_NEIGHBORS}.")
+    sel = G.resolve(args["genes"])
+    if sel.error:
+        return fail(sel.error)
+    if not sel.genes:
+        return sel.summary()
+    record = sel.record
+    capped = len(sel.genes) > MAX_GCV_GENES
+    # summary() names the next offset from what is shown, so trimming here keeps it right.
+    sel.genes = sel.genes[:MAX_GCV_GENES]
+    lines = [sel.summary(int(args["genes"].get("offset") or 0))]
+    if capped:
+        lines.append(f"One GCV view takes at most {MAX_GCV_GENES} query genes; the "
+                     "selection line names the offset for the rest.")
+
+    instances = _gcv_instances(ctl)
+    explicit = (args.get("instance") or "").strip()
+    if instances is None:
+        if explicit:
+            return fail("this catalog records no GCV instances, so 'instance' cannot be "
+                        "chosen; leave it out to use LEGUMISTA_GCV_URL.")
+        instance, base, source = None, GCV_URL, GCV_SOURCE
+        provenance = (f"This catalog records no GCV placements, so whether GCV holds "
+                      f"{record['id']} was NOT CHECKED.")
+    else:
+        instance, reason = _choose_gcv(instances, record, explicit)
+        if instance is None:
+            return "\n".join(lines + [reason, catalog_stamp(ctl)])
+        meta = instances[instance] or {}
+        base = meta.get("url") or GCV_URL
+        place = _gcv_placements(record, instance)[0]
+        source = place.get("source") or meta.get("source") or GCV_SOURCE
+        fetched = meta.get("fetched_at", "")
+        provenance = (f"That {instance} holds {record['id']} is from the catalog's record "
+                      f"of it" + (f" ({fetched})" if fetched else "") + ".")
+    if not _TRACK_ID_RE.match(str(source)):
+        return fail(f"the catalog gives GCV source {source!r}, which is not a plain "
+                    "identifier; this is a catalog defect.")
+
+    url = _gcv_url(base, source, [g.id for g in sel.genes], neighbors)
+    lines.append(f"GCV ({instance or 'configured instance'}: {base}), source {source}, "
+                 f"{len(sel.genes)} query gene(s), "
+                 + (f"{neighbors} neighbors each side" if neighbors
+                    else "GCV's default neighbors"))
+    lines += [url, provenance, catalog_stamp(ctl)]
+    return "\n".join(lines)
+
+
 def browser_tools() -> list:
     params = {
         "type": "object",
@@ -416,9 +538,27 @@ def browser_tools() -> list:
         },
     }
 
+    gcv_params = {
+        "type": "object",
+        "properties": {
+            "genes": G.SELECTOR_SCHEMA,
+            "neighbors": {"type": "integer",
+                          "description": f"Genes shown either side of each query gene, "
+                                         f"1–{MAX_NEIGHBORS}; default: GCV's own."},
+            "instance": {"type": "string",
+                         "description": "A GCV instance from the catalog (e.g. 'lis'); "
+                                        "default: one that holds the annotation."},
+        },
+        "required": ["genes"],
+    }
+
     async def run(args):
         import asyncio
         return await asyncio.to_thread(_browser_link, args)
+
+    async def run_gcv(args):
+        import asyncio
+        return await asyncio.to_thread(_gcv_link, args)
 
     return [Tool(
         name="browser_link",
@@ -426,4 +566,13 @@ def browser_tools() -> list:
             "A link that opens genes or a region in an LIS JBrowse 2 instance (gene "
             "models, genes highlighted or as their own track), or a dotplot of two "
             "genomes. Builds a URL only; says when no instance serves the assembly."),
-        parameters=params, read_only=True, run=run)]
+        parameters=params, read_only=True, run=run),
+        Tool(
+        name="gcv_link",
+        description=(
+            f"A link that opens genes in LIS's Genome Context Viewer: each gene (up to "
+            f"{MAX_GCV_GENES}) as a query track with its neighbors, beside similar "
+            "contexts GCV finds in other genomes by gene family, with macro-synteny. "
+            "Builds a URL only; says when GCV does not hold the annotation, or that it "
+            "could not check."),
+        parameters=gcv_params, read_only=True, run=run_gcv)]

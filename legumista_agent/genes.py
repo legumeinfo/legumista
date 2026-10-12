@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Gene selectors: a list of genes named by a short, reproducible definition.
 
-Tools that take genes (`lis_gene`, `extract_features`, `browser_link`) accept one
-argument, a selector, in one of four forms:
+Tools that take genes (`lis_gene`, `extract_features`, `browser_link`, `gcv_link`)
+accept one argument, a selector, in one of four forms:
 
     {"ids": ["GmNARK", "Glyma.12G040000"], "collection": "Wm82.gnm4.ann1.T8TQ"}
     {"region": "glyma.Wm82.gnm4.Gm12:2800000-3000000"}

@@ -1,4 +1,4 @@
-"""Gene selectors, `extract_features` and `browser_link`.
+"""Gene selectors, `extract_features`, `browser_link` and `gcv_link`.
 
 A small synthetic soybean contig with real bgzipped, indexed FASTA and GFF3 files, so
 the htslib worker really runs and every expected sequence is computed from the contig
@@ -730,6 +730,89 @@ def test_the_dotplot_uses_the_placed_synteny_track(placed):
     spec = json.loads(_params(_links(out.text)[0])["session"][len("spec-"):])
     assert spec["views"][0]["tracks"] == ["deployed.synteny.track"]
     assert _links(out.text)[0].startswith(AG)
+
+
+# --- gcv_link -----------------------------------------------------------------------------
+GCV = "https://gcv.legumeinfo.org/"
+
+
+def gcv(**args):
+    return run(asyncio.to_thread(B._gcv_link, args))
+
+
+def test_a_gcv_link_names_the_genes_by_their_lis_ids(world):
+    out = gcv(genes={"ids": ["GmNARK"], "collection": "Wm82.gnm4.ann1.T8TQ"}, neighbors=8)
+    assert _links(out.text) == [f"{GCV}gene;lis={Bg}?neighbors=8"]
+    assert "whether GCV holds Wm82.gnm4.ann1.T8TQ was NOT CHECKED" in out.text
+
+
+def test_a_region_selector_gives_one_view_in_genome_order(world):
+    out = gcv(genes={"region": f"{GM12}:1-2000"})
+    assert _links(out.text) == [f"{GCV}gene;lis={A},{Bg},{Cg}"]
+    assert "GCV's default neighbors" in out.text
+
+
+def test_more_genes_than_one_view_takes_names_the_next_offset(world, monkeypatch):
+    monkeypatch.setattr(B, "MAX_GCV_GENES", 2)
+    out = gcv(genes={"region": f"{GM12}:1-2000"})
+    assert _links(out.text) == [f"{GCV}gene;lis={A},{Bg}"]
+    assert "genes 1–2 of 3" in out.text and "pass offset=2" in out.text
+    assert "at most 2 query genes" in out.text
+
+
+def test_gcv_link_refuses_coordinates_and_bad_neighbors(world):
+    assert "not coordinates" in gcv(region=f"{GM12}:1-2000").text
+    sel = {"ids": [A], "collection": "Wm82.gnm4.ann1.T8TQ"}
+    for bad in (0, B.MAX_NEIGHBORS + 1, "10", True):
+        out = gcv(genes=sel, neighbors=bad)
+        assert out.is_error and f"from 1 to {B.MAX_NEIGHBORS}" in out.text, bad
+
+
+@pytest.fixture
+def gcv_placed(world):
+    """The fixture catalog with GCV placements: one instance up holding the gnm4
+    annotation, one unavailable at build time."""
+    doc = json.loads(open(C.CATALOG_PATH).read())
+    doc["gcv_instances"] = {
+        "lis": {"url": "https://gcv.example.org/", "source": "lis", "status": "ok",
+                "fetched_at": "2026-10-12T12:00:00Z"},
+        "mirror": {"url": "https://gcv-mirror.example.org/", "source": "lis",
+                   "status": "unavailable", "detail": "HTTP 503"}}
+    by_id = {c["id"]: c for c in doc["collections"]}
+    by_id["Wm82.gnm4.ann1.T8TQ"]["gcv"] = [{"instance": "lis", "source": "legumes"}]
+    open(C.CATALOG_PATH, "w").write(json.dumps(doc))
+    C.reset()
+    return world
+
+
+def test_a_placed_gcv_link_uses_the_catalogs_instance_and_source(gcv_placed):
+    out = gcv(genes={"ids": [A], "collection": "Wm82.gnm4.ann1.T8TQ"})
+    assert _links(out.text) == [f"https://gcv.example.org/gene;legumes={A}"]
+    assert "That lis holds Wm82.gnm4.ann1.T8TQ is from the catalog's record" in out.text
+    assert "NOT CHECKED" not in out.text
+
+
+def test_an_annotation_gcv_does_not_hold_is_a_finding_with_what_was_checked(gcv_placed):
+    out = gcv(genes={"ids": [f"{PV}.Phvul.002G100400"], "collection": "G19833.gnm2.ann1.pScz"})
+    assert not out.is_error and not _links(out.text)
+    assert "no GCV instance holds G19833.gnm2.ann1.pScz (checked: lis)" in out.text
+    assert "NOT CHECKED: mirror" in out.text
+
+
+def test_an_explicit_gcv_instance_is_checked(gcv_placed):
+    sel = {"ids": [A], "collection": "Wm82.gnm4.ann1.T8TQ"}
+    assert "NOT CHECKED" in gcv(genes=sel, instance="mirror").text
+    assert "no GCV instance 'elsewhere'" in gcv(genes=sel, instance="elsewhere").text
+
+
+def test_a_source_that_is_not_an_identifier_is_a_catalog_defect(gcv_placed):
+    doc = json.loads(open(C.CATALOG_PATH).read())
+    next(c for c in doc["collections"] if c["id"] == "Wm82.gnm4.ann1.T8TQ")["gcv"] = [
+        {"instance": "lis", "source": "lis;evil=x"}]
+    open(C.CATALOG_PATH, "w").write(json.dumps(doc))
+    C.reset()
+    out = gcv(genes={"ids": [A], "collection": "Wm82.gnm4.ann1.T8TQ"})
+    assert out.is_error and "catalog defect" in out.text
 
 
 # --- lis_gene over a selector -----------------------------------------------------------
