@@ -134,7 +134,7 @@ proxy caps what a connection may send far below any useful upload.
 | --- | --- |
 | `mine_search` | An LIS mine's keyword search, as its search box runs it, with counts by category and organism |
 | `mine_gene_search` | Genes or gene families whose description contains a phrase — from a function to candidate genes |
-| `mine_gene_symbol` | Resolve a gene symbol to identifiers |
+| `mine_gene_symbol` | Resolve a gene symbol, locus name or synonym to identifiers |
 | `mine_gene_proteins` | Protein records: identifier, length, molecular weight |
 | `mine_gene_families` | Gene-family assignments |
 | `mine_gene_ontology` | GO and other ontology annotations |

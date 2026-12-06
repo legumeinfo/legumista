@@ -264,6 +264,12 @@ def test_lineage_walks_to_the_parent_genome(catalog):
     assert "derived from Wm82.gnm4.4PTR" in out
 
 
+def test_lineage_accepts_a_collection_built_from_a_gene_id(catalog):
+    out = C._lineage({"collection": "glyma.Wm82.gnm4.ann1"})
+    assert "lineage of Wm82.gnm4.ann1.T8TQ" in out
+    assert "derived from Wm82.gnm4.4PTR" in out
+
+
 def test_lineage_dedupes_the_citation_bundle(catalog):
     """The annotation and its genome share a DOI; citing must not double-count."""
     out = C._lineage({"collection": "Wm82.gnm4.ann1.T8TQ"})

@@ -232,6 +232,41 @@ def catalog_stamp(ctl) -> str:
     )
 
 
+_ABBREV_LEAD = re.compile(r"^([a-z]{4,6})\.(.+)$")
+
+
+def match_collections(ctl, identifier, within=""):
+    """Collections an id names: (records, exact).
+
+    The exact id first. Failing that, the two forms agents build from a gene ID instead
+    of taking the id from lis_find: a leading species abbreviation
+    ('glyma.Wm82.gnm4.ann1.T8TQ') and a missing 4-character key ('Wm82.gnm4.ann1'), alone
+    or together. A built form matches only where the dropped key is the last part of a
+    real id, so 'Wm82.gnm4' names a genome, never an annotation on it. `within` keeps
+    collections under one 'Genus/species/type' path."""
+    pool = [c for c in ctl.collections
+            if not within or c["path"].startswith(within.rstrip("/") + "/")]
+    exact = [c for c in pool if c["id"] == identifier]
+    if exact:
+        return exact, True
+    taxa = (getattr(ctl, "document", None) or {}).get("taxa") or {}
+
+    def abbrev_of(c):
+        return (c.get("scientific_name_abbrev")
+                or (taxa.get(f"{c.get('genus')}/{c.get('species')}") or {}).get("abbrev"))
+
+    abbrev, rest = "", identifier
+    lead = _ABBREV_LEAD.match(identifier)
+    if lead and any(abbrev_of(c) == lead.group(1) for c in pool):
+        abbrev, rest = lead.groups()
+    pool = [c for c in pool if not abbrev or abbrev_of(c) == abbrev]
+    hits = [c for c in pool if c["id"] == rest]
+    if not hits:
+        hits = [c for c in pool if c["id"].startswith(rest + ".")
+                and "." not in c["id"][len(rest) + 1:]]
+    return hits, False
+
+
 def catalog_unavailable() -> str:
     reason = _STATE.get("error")
     return _unavailable_text() + (f"\n(reason: {reason})" if reason else "")
@@ -457,6 +492,9 @@ def _lineage(args) -> str:
     # Accept a full path as well as a bare id; agents carry paths around.
     if "/" in identifier:
         identifier = identifier.rstrip("/").split("/")[-1]
+    hits, _exact = match_collections(ctl, identifier)
+    if len({c["id"] for c in hits}) == 1:
+        identifier = hits[0]["id"]
 
     result = ctl.lineage(identifier)
     if not result["found"]:

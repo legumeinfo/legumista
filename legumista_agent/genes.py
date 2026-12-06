@@ -356,6 +356,38 @@ def _resolve_ids(ids, record, index, sel):
     return [index["genes"][g] for g in found]
 
 
+_TRAILING_NUMBER = re.compile(r"^(.*?)(\d+)$")
+
+
+def _contig_key(name):
+    """('glyma.Wm82.gnm4.Gm', 12) for 'glyma.Wm82.gnm4.Gm12': a natural sort key."""
+    m = _TRAILING_NUMBER.match(name)
+    return (m.group(1), int(m.group(2))) if m else (name, -1)
+
+
+def _contig_miss(record, contig, index):
+    """A region on a contig the annotation has no gene on: the names it does use. Each
+    assembly names its chromosomes its own way (Gm12, Chr01, Vu01...), so the reply gives
+    the real names, and the one with the same number when there is exactly one."""
+    contigs = index["by_contig"]
+    by_genes = sorted(contigs, key=lambda c: (-len(contigs[c]), _contig_key(c)))
+    out = (f"error: no gene of {record['id']} is on {contig!r}. Its genes are on "
+           f"{len(contigs):,} contig(s)")
+    if not by_genes:
+        return out + "."
+    stem = _contig_key(by_genes[0])[0]
+    main = sorted((c for c in contigs if _contig_key(c)[0] == stem), key=_contig_key)
+    shown = main if len(main) <= 4 else [main[0], main[1], "...", main[-1]]
+    out += (f"; its chromosomes are named {', '.join(shown)}"
+            + (f" ({len(main)})" if len(main) > 4 else "") + ".")
+    number = _TRAILING_NUMBER.match(contig)
+    if number:
+        same = [c for c in main if _contig_key(c)[1] == int(number.group(2))]
+        if len(same) == 1:
+            out += f" The one numbered {int(number.group(2))} is {same[0]!r}."
+    return out
+
+
 def _resolve_region(region, record, index, sel):
     contig, lo, hi, err = tools_lis._parse_region(region)
     if err:
@@ -363,8 +395,7 @@ def _resolve_region(region, record, index, sel):
         return []
     genes = index["by_contig"].get(contig)
     if genes is None:
-        sel.error = (f"error: no gene of {record['id']} is on {contig!r}. Contig names carry "
-                     "the assembly prefix, e.g. 'glyma.Wm82.gnm4.Gm12'.")
+        sel.error = _contig_miss(record, contig, index)
         return []
     lo = 1 if lo is None else lo
     hi = max(g.end for g in genes) if hi is None else hi

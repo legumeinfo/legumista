@@ -46,7 +46,7 @@ import os
 import re
 import threading
 import urllib.parse
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from xml.sax.saxutils import quoteattr
@@ -820,7 +820,7 @@ def _merged_result(key, compute):
 
 
 def _execute(args, title, view, constraints, sort=None, assembly_col=1,
-             subject_key="gene", subject_hint="a gene identifier such as 'Glyma.12G040000'",
+             subject_key="gene", subject_hint="a gene identifier such as 'Glyma.11G089400'",
              require_taxon=False, footer=None, on_empty=None, genus_hint="", holds=None,
              **_ignored):
     """Run one PathQuery against every mine that covers its subject (_plan), fetch each
@@ -1074,16 +1074,20 @@ def _catalog_symbol(args) -> str:
     return _cap("\n".join(lines))
 
 
-def _gene_symbol(args) -> str:
-    """Resolve a gene SYMBOL to its gene ID(s) — the lookup `lis_gene` cannot do.
+def _empty_hook(seen, title):
+    """on_empty hook that records the miss and words it briefly."""
+    def hook(mine, subject):
+        seen["empty"] = True
+        return f"{title} — {subject} [mine: {mine}]: no matches."
+    return hook
 
-    The catalog's curated symbols answer first, offline and fully qualified; the mines
-    answer too, since their curation is broader and they carry every publication, not one
-    DOI. `=` is case-insensitive in InterMine (GmNARK / gmnark / GMNARK all match). One row
-    per publication, because the DOIs are the point: they hand the literature tools a
-    citation for the functional claim."""
-    symbol = (args.get("symbol") or "").strip()
-    curated = _catalog_symbol(args) if symbol else ""
+
+def _symbol_records(args, name):
+    """The catalog's curated symbols and every mine's symbol records, for one name:
+    (text, found, failures)."""
+    seen = {"empty": False}
+    args = {**args, "symbol": name}
+    curated = _catalog_symbol(args)
     hint = ""
     if curated:
         genera = {_gene_genus(line.split(" | ")[1].strip())
@@ -1094,12 +1098,106 @@ def _gene_symbol(args) -> str:
         ["GeneFunction.symbol", "GeneFunction.symbolLong",
          "GeneFunction.gene.name", "GeneFunction.gene.primaryIdentifier",
          "GeneFunction.synopsis", "GeneFunction.publications.doi"],
-        [("GeneFunction.symbol", "=", symbol)],
+        [("GeneFunction.symbol", "=", name)],
         assembly_col=None, subject_key="symbol",
-        subject_hint="a gene symbol such as 'GmNARK' or 'PvSYMRK'", genus_hint=hint)
-    if not curated:
-        return mined
-    return _cap(curated + "\n\n" + mined)
+        subject_hint="a gene symbol or other gene name", genus_hint=hint,
+        on_empty=_empty_hook(seen, "Gene symbol"))
+    failures = [f"symbol records for {name!r}: {mined}"] if _unsettled(mined) else []
+    if curated:
+        return _cap(curated + "\n\n" + mined), True, failures
+    return mined, not seen["empty"] and not _no_answer(mined), failures
+
+
+def _identifier_lookup(args, name):
+    """The mines' LOOKUP for one name, which matches gene IDs, names and synonyms the
+    way a mine's list upload does: (text, found, failures). Locus names often live only
+    here, as a synonym of one assembly's gene."""
+    seen = {"empty": False}
+    looked = _execute(
+        {**args, "gene": name}, "Genes by identifier lookup",
+        ["Gene.name", "Gene.assemblyVersion", "Gene.annotationVersion",
+         "Gene.primaryIdentifier", "Gene.description"],
+        [("Gene", "LOOKUP", name)], assembly_col=1,
+        on_empty=_empty_hook(seen, "Identifier lookup"))
+    failures = [f"identifier lookup for {name!r}: {looked}"] if _unsettled(looked) else []
+    return looked, not seen["empty"] and not _no_answer(looked), failures
+
+
+def _unsettled(text):
+    """A route's reply that did not settle the question: an error, a failed or
+    incomplete mine, or a fetch still running."""
+    return (text.startswith("error") or "FAILED" in text or "INCOMPLETE" in text
+            or "STILL FETCHING" in text)
+
+
+def _no_answer(text):
+    """A reply with no rows to show: every mine failed, or the fetch is still running."""
+    return text.startswith("error") or "STILL FETCHING" in text
+
+
+def _symbol_prefix(taxon):
+    """("Ca", "Cicer arietinum"): the species prefix LIS gene symbols carry, from a
+    species taxon; ("", "") without one."""
+    genus, species, label, err, _unresolved = _taxon_scope(taxon)
+    if err or not genus or not species:
+        return "", ""
+    return genus[0].upper() + species[0].lower(), label
+
+
+def _gene_symbol(args) -> str:
+    """Resolve a gene name to its gene ID(s).
+
+    The catalog's curated symbols answer first, offline and fully qualified; the mines
+    answer too, since their curation is broader and they carry every publication, not one
+    DOI. `=` is case-insensitive in InterMine (GmNARK / gmnark / GMNARK all match). One row
+    per publication, because the DOIs are the point: they hand the literature tools a
+    citation for the functional claim.
+
+    A name no symbol record holds goes on to two fallbacks, both run and both reported:
+    the mines' identifier lookup (synonyms, which is how a mine's list upload resolves a
+    locus name) and, for a species, the name with that species' symbol prefix (LIS
+    symbols carry one). A miss says every route it checked."""
+    symbol = (args.get("symbol") or "").strip()
+    if not symbol:
+        return "error: missing 'symbol' — a gene symbol or other gene name."
+    text, found, failures = _symbol_records(args, symbol)
+    if found:
+        return text
+    sections = []
+    looked, looked_found, more = _identifier_lookup(args, symbol)
+    failures += more
+    if looked_found:
+        sections.append(f"The mines' identifier lookup for {symbol!r} (gene IDs, names and "
+                        "synonyms: what a mine's list upload matches). A synonym can belong "
+                        "to one assembly's copy of a gene only; the Assembly column says "
+                        "which.\n" + looked)
+    prefix, label = _symbol_prefix(args.get("taxon") or "")
+    if prefix and not symbol.lower().startswith(prefix.lower()):
+        alt = prefix + symbol
+        alt_text, alt_found, more = _symbol_records(args, alt)
+        failures += more
+        if alt_found:
+            sections.append(f"With {label}'s symbol prefix, {alt!r}, as a symbol:\n"
+                            + alt_text)
+        tried = f"; and the symbol records for {alt!r}, with {label}'s symbol prefix"
+    elif not prefix:
+        tried = ("; the species symbol prefix ('Ca' for Cicer arietinum) was not tried: "
+                 "it needs a species taxon")
+    else:
+        tried = ""
+    tail = ("\n\nNot every check completed:\n" + "\n".join(failures)) if failures else ""
+    if sections:
+        lead = (f"No curated or mine symbol record is named {symbol!r}"
+                + (" (some checks did not complete; see the end)" if failures else "")
+                + ". Other routes found:")
+        return _cap("\n\n".join([lead] + sections) + tail)
+    scope = f" in {label}" if label else ""
+    out = (f"No gene named {symbol!r}{scope}. Checked: curated LIS symbols; the mines' "
+           "symbol records (GeneFunction.symbol); the mines' identifier lookup (gene IDs, "
+           f"names, synonyms){tried}.")
+    if failures:
+        out += " Not every check completed, so this is not a confirmed absence." + tail
+    return _cap(out)
 
 
 _FAMILY_CAVEAT = (
@@ -1145,8 +1243,8 @@ def _gene_family_members(args) -> str:
              + (f" in {scope}" if scope else ""))
     if not family:
         if not gene:
-            return ("error: provide 'gene' (e.g. 'Glyma.12G040000') or 'family' "
-                    "(e.g. 'Legume.fam3.10524').")
+            return ("error: provide 'gene' (e.g. 'Glyma.11G089400') or 'family' "
+                    "(a legume.fam3 or legfed_v1_0 id, as mine_gene_families prints it).")
         explicit = (args.get("mine") or "").strip()
         candidates = [explicit] if explicit else [MINE] + [
             m for m in [_genus_mine(_gene_genus(gene), "Gene")] if m and m != MINE]
@@ -1208,7 +1306,7 @@ def _gene_family_members(args) -> str:
          "Gene.organism.genus", "Gene.organism.species", "Gene.assemblyVersion"],
         constraints, sort="Gene.organism.genus asc Gene.primaryIdentifier asc",
         assembly_col=None, subject_key="family",
-        subject_hint="a gene family identifier such as 'Legume.fam3.10524'",
+        subject_hint="a gene family identifier (legume.fam3 or legfed_v1_0)",
         on_empty=explain, genus_hint=_gene_genus(gene), holds=holds)
     return prefix + out + "\n\n" + _FAMILY_CAVEAT
 
@@ -1243,7 +1341,7 @@ def _gene_search(args) -> str:
     query = (args.get("query") or "").strip()
     if len(query) < _SEARCH_MIN:
         return (f"error: 'query' needs at least {_SEARCH_MIN} characters of description "
-                "text, e.g. 'receptor kinase'.")
+                "text: a product name as gene descriptions write it.")
     kind = (args.get("search") or "genes").strip().lower()
     if kind not in ("genes", "families"):
         return "error: 'search' must be 'genes' or 'families'."
@@ -1265,7 +1363,10 @@ def _gene_search(args) -> str:
         nxt = ""
     title = f"Gene {'families' if kind == 'families' else 'search'} by description"
 
+    seen = {"empty": False}
+
     def empty(mine_name, subject):
+        seen["empty"] = True
         return (f"{title}: no {kind} in {mine_name} with a description containing "
                 f"{subject!r}. Descriptions spell out product names, not abbreviations: "
                 "try the full name or a shorter phrase"
@@ -1275,10 +1376,23 @@ def _gene_search(args) -> str:
         return "\n".join(x for x in (_whole_word_note(rows, query, col), _SEARCH_CAVEAT,
                                       nxt) if x)
 
-    return _execute(args, title, view, constraints, sort=sort,
-                    assembly_col=None, subject_key="query",
-                    subject_hint="description text such as 'receptor kinase'",
-                    footer=footer, on_empty=empty)
+    out = _execute(args, title, view, constraints, sort=sort,
+                   assembly_col=None, subject_key="query",
+                   subject_hint="description text: a product name",
+                   footer=footer, on_empty=empty)
+    # Agents search descriptions for gene names ('TFL1'), which descriptions rarely carry.
+    # A name-like query that finds nothing is also tried as a name, and said so.
+    if seen["empty"] and kind == "genes" and _NAME_LIKE.fullmatch(query):
+        named = _gene_symbol({**{k: args[k] for k in ("taxon", "mine") if args.get(k)},
+                              "symbol": query})
+        if not named.startswith(("No gene named", "error")):
+            out = _cap(out + f"\n\n{query!r} also resolves as a gene name "
+                       "(mine_gene_symbol's routes):\n" + named)
+    return out
+
+
+# One token with a digit or an inner capital: 'TFL1', 'WI12', 'alpha-SNAP', not 'kinase'.
+_NAME_LIKE = re.compile(r"(?=\S*(?:\d|(?<=.)[A-Z]))[A-Za-z][A-Za-z0-9._-]{1,24}")
 
 
 # --- a mine's own keyword search -----------------------------------------------------
@@ -1454,6 +1568,80 @@ def _keyword_search(args) -> str:
     return _reply(args, title, query, fetched, items, head_extra=notes, tail_extra=tail)
 
 
+# A trait search is a substring match on the mine's own trait names, and those are often
+# abbreviations or breeding codes ('SCN', 'R8') where an agent types a phrase. A miss lists
+# the mine's actual names that share a word with the query, and the most common ones, so
+# the next call can use one: the vocabulary, not a guess at what was meant. The names
+# come from the whole trait column (a few thousand rows in the largest mine), counted
+# here, so each count is the QTLs or associations the name has.
+TRAIT_NAMES_SHOWN = 30
+_WORDS = re.compile(r"[a-z0-9]+")
+
+
+def _trait_names(mine, root):
+    """([(trait name, rows)], error): every trait name `root` rows carry in this mine,
+    with how many rows carry it, most first."""
+    def compute():
+        got = _fetch_all(mine, [f"{root}.trait.name", f"{root}.id"], [], None)
+        if got.error or got.incomplete:
+            return (None, got.error or got.incomplete), False
+        counts = Counter(str(r[0]) for r in got.rows if r and r[0])
+        return (sorted(counts.items(), key=lambda x: (-x[1], x[0].lower())), None), True
+
+    return _cached(("trait-names", mine, root), compute)
+
+
+def _shared_start(a, b):
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return n
+
+
+def _trait_candidates(query, items):
+    """Trait names sharing a word with the query, most shared words first: two words
+    share when both have 4+ letters and start alike for 5 letters, or the whole of the
+    shorter one ('flowering' and 'flower', not 'cyst' and 'Cys')."""
+    words = [w for w in _WORDS.findall(query.lower()) if len(w) >= 4]
+
+    def shared(name):
+        toks = [t for t in _WORDS.findall(name.lower()) if len(t) >= 4]
+        return sum(any(_shared_start(w, t) >= min(5, len(w), len(t)) for t in toks)
+                   for w in words)
+
+    scored = [(shared(n), n, c) for n, c in items]
+    return [(n, c) for k, n, c in sorted(scored, key=lambda x: (-x[0], -x[2], x[1].lower()))
+            if k]
+
+
+def _trait_miss(root, title, unit):
+    """on_empty hook for the trait tools: the miss, then the mine's trait vocabulary --
+    the names that share a word with the query, and the most common names, since the
+    mine's name for a trait is often a short form that shares no word with it."""
+    def hook(mine, subject):
+        head = f"{title} — {subject} [mine: {mine}]: no trait name contains {subject!r}."
+        items, err = _trait_names(mine, root)
+        if err:
+            return head + f" Listing {mine}'s trait names failed ({err})."
+        if not items:
+            return head + f" {mine} holds no {unit} for any trait."
+        hits = _trait_candidates(subject, items)[:TRAIT_NAMES_SHOWN]
+        lines = [head]
+        if hits:
+            lines.append(f"{mine}'s trait names sharing a word with it, most shared words "
+                         f"first ({unit} each):")
+            lines += [f"  {name} ({n:,})" for name, n in hits]
+        else:
+            lines.append(f"None of {mine}'s {len(items):,} trait names shares a word with it.")
+        common = [(n, c) for n, c in items if (n, c) not in hits][:TRAIT_NAMES_SHOWN]
+        lines.append(f"Most common of its {len(items):,} trait names ({unit} each): "
+                     + ", ".join(f"{name} ({n:,})" for name, n in common))
+        return "\n".join(lines)
+    return hook
+
+
 def _trait_qtls(args) -> str:
     """Trait -> QTLs. Per-species mine only (see _resolve_mine)."""
     return _execute(
@@ -1462,7 +1650,8 @@ def _trait_qtls(args) -> str:
          "QTL.markerR2", "QTL.qtlStudy.primaryIdentifier"],
         [("QTL.trait.name", "CONTAINS", (args.get("trait") or "").strip())],
         assembly_col=None, subject_key="trait", require_taxon=True,
-        subject_hint="a trait name or fragment such as 'seed protein'")
+        subject_hint="a trait name or part of one",
+        on_empty=_trait_miss("QTL", "QTLs", "QTLs"))
 
 
 def _catalog_gwas_ids():
@@ -1529,7 +1718,8 @@ def _trait_gwas(args) -> str:
         [("GWASResult.trait.name", "CONTAINS", (args.get("trait") or "").strip())],
         sort="GWASResult.pValue asc", assembly_col=None, subject_key="trait",
         require_taxon=True, footer=_gwas_bridge,
-        subject_hint="a trait name or fragment such as 'seed protein'")
+        subject_hint="a trait name or part of one",
+        on_empty=_trait_miss("GWASResult", "GWAS associations", "associations"))
 
 
 def _marker_position(args) -> str:
@@ -1544,7 +1734,7 @@ def _marker_position(args) -> str:
          "GeneticMarker.chromosomeLocation.start", "GeneticMarker.chromosomeLocation.end"],
         [("GeneticMarker", "LOOKUP", (args.get("marker") or "").strip())],
         assembly_col=None, subject_key="marker", require_taxon=True,
-        subject_hint="a marker name such as 'ss715614263'")
+        subject_hint="a marker name as the mine lists it")
 
 
 # --- registry -------------------------------------------------------------------------
@@ -1570,7 +1760,7 @@ _PAGE_ARGS = {
 }
 _GENE_ARG = {
     "gene": {"type": "string",
-             "description": "Gene ID, bare ('Glyma.12G040000') or fully qualified."},
+             "description": "Gene ID, bare ('Glyma.11G089400') or fully qualified."},
     **_MINE_ARGS,
     **_PAGE_ARGS,
 }
@@ -1626,12 +1816,16 @@ def mine_tools() -> list:
                                        "identifier shown in a previous result)."}},
             _gene_expression),
         _mk("mine_gene_symbol",
-            "A gene symbol (GmNARK, PvSYMRK) to its gene IDs, full name, synopsis and "
-            "DOIs: the catalog's curated record when it has the symbol, and every mine "
-            "that holds symbols for the genus, merged. The other gene tools match "
-            "identifiers, not symbols.",
+            "A gene name to its gene IDs. A symbol (LIS curates them species-prefixed) gives full name, "
+            "synopsis and DOIs: the catalog's curated record, and every mine that holds "
+            "symbols for the genus, merged. A name no symbol record holds (a locus name, "
+            "a synonym) goes on to the mines' identifier lookup, the matching a mine's "
+            "list upload does, and, with a species taxon, to the name with that "
+            "species' symbol prefix. The other gene tools match identifiers, not "
+            "symbols.",
             {"symbol": {"type": "string",
-                        "description": "Gene symbol, e.g. 'GmNARK'. Case-insensitive, exact."},
+                        "description": "Gene symbol or other gene name, as written. "
+                                       "Case-insensitive, exact."},
              **_MINE_ARGS,
              **_PAGE_ARGS},
             _gene_symbol, required=("symbol",)),
@@ -1641,9 +1835,10 @@ def mine_tools() -> list:
             "one species' or genus's members, member_assembly/member_annotation one "
             "genome; assembly/annotation pick the gene's own copy. Members are "
             "homologs, paralogs included: not an orthology call.",
-            {"gene": {"type": "string", "description": "Gene identifier, e.g. 'Glyma.12G040000'."},
+            {"gene": {"type": "string", "description": "Gene identifier, e.g. 'Glyma.11G089400'."},
              "family": {"type": "string",
-                        "description": "Gene family identifier, e.g. 'Legume.fam3.10524'. "
+                        "description": "Gene family identifier (legume.fam3 or legfed_v1_0), as "
+                                       "mine_gene_families prints it. "
                                        "Skips the gene->family step."},
              **_MINE_ARGS,
              **_PAGE_ARGS,
@@ -1659,14 +1854,14 @@ def mine_tools() -> list:
             _gene_family_members, required=()),
         _mk("mine_gene_search",
             "Genes, or with search='families' gene families, whose description "
-            "contains a phrase as a substring, so 'receptor kinase' also takes "
-            "'receptor kinase-like': the way from a function to genes. Answers from "
+            "contains a phrase as a substring, so it also matches inside longer words "
+            "(a '-like' form included): the way from a function to genes. Answers from "
             "legumemine and, for one genus, its own mine, merged. Descriptions only, "
             "never IDs. Descriptions are transferred from homologs, so a hit is a "
             "candidate, and close paralogs share them.",
             {"query": {"type": "string",
                        "description": "Description text, matched case-insensitively as a "
-                                      "substring, e.g. 'receptor kinase'. Use full "
+                                      "substring. Use full "
                                       "product names, not abbreviations."},
              "search": {"type": "string", "enum": ["genes", "families"],
                         "description": "'genes' (default) or 'families'."},
@@ -1676,13 +1871,14 @@ def mine_tools() -> list:
         _mk("mine_search",
             "A mine's own keyword search, as its search box runs it: whole words in "
             "every indexed class and field (genes, proteins, families, QTL, ontology "
-            "terms…), so 'receptor kinase' does not take 'receptor kinase-like'. "
+            "terms…), so a phrase does not match inside a longer word, as "
+            "mine_gene_search's substring match does. "
             "Runs in legumemine and, for one species or genus, its own mine, each in "
             "full, merged; gives each mine's total and counts by category and organism, "
             "as a mine's results page does. category narrows to one category.",
             {"query": {"type": "string",
                        "description": "Keywords: a quoted phrase, OR, AND NOT, or a "
-                                      "trailing * (\"receptor kinase\")."},
+                                      "trailing *."},
              **_MINE_ARGS,
              "category": {"type": "string",
                           "description": "One category from the counts, e.g. 'Gene', "
@@ -1693,20 +1889,22 @@ def mine_tools() -> list:
             "QTLs mapped for a trait: QTL, linkage group, LOD, marker R2, study. Needs "
             "taxon: QTL data lives only in genus mines.",
             {"trait": {"type": "string",
-                       "description": "Trait name or fragment, e.g. 'seed protein', "
-                                      "'days to maturity'. Substring match."},
+                       "description": "Trait name or part of one, matched as a "
+                                      "substring of the mine's trait names; a miss "
+                                      "lists them."},
              **_TAXON_ARG}, _trait_qtls, required=("trait",)),
         _mk("mine_trait_gwas",
             "GWAS associations for a trait, most significant first: marker, p-value, "
             "study. Study ids match Data Store gwas collections, which lis_files "
             "reads. Needs taxon.",
             {"trait": {"type": "string",
-                       "description": "Trait name or fragment, e.g. 'seed protein'."},
+                       "description": "Trait name or part of one, matched as a "
+                                      "substring; a miss lists the mine's trait names."},
              **_TAXON_ARG}, _trait_gwas, required=("trait",)),
         _mk("mine_marker_position",
             "A marker's physical position on each assembly that carries it; positions "
             "differ between assemblies. Needs taxon.",
             {"marker": {"type": "string",
-                        "description": "Marker name, e.g. 'ss715614263'."},
+                        "description": "Marker name as the mine lists it."},
              **_TAXON_ARG}, _marker_position, required=("marker",)),
     ]

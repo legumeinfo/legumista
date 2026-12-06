@@ -42,8 +42,8 @@ disagree, report both, each with its source.
   4-character key (`Wm82.gnm4.ann1.T8TQ`): take ids from `lis_find`, never build them.
   `gnmN` is an assembly version and `annN` an annotation of it.
 - **Gene IDs** are fully qualified as `<abbrev>.<strain>.gnmN.annN.<name>`
-  (`glyma.Wm82.gnm4.ann1.Glyma.12G040000`). A bare name can exist in several assemblies
-  as different loci (`Glyma.12G040000` in gnm2, gnm4 and gnm6), so name the assembly.
+  (`glyma.Wm82.gnm4.ann1.Glyma.11G089400`). A bare name can exist in several assemblies
+  as different loci (`Glyma.11G089400` in gnm2, gnm4 and gnm6), so name the assembly.
   Names need not survive re-annotation (peanut's Tifrunner gnm2 ann2 renamed every
   gene): move between annotations with a selector's `translate_to`. A genus mine may drop
   the name's first token (ArachisMine's `arahy.Tifrunner.gnm2.ann1.GHMM2H` is
@@ -104,7 +104,11 @@ do not retrieve: they hand back URLs, sequence names and region strings for `fas
 - No arguments: the genera. `{taxon}`: that species' data types. `{taxon, type}`: its
   collections, with synopsis, genotype, expression unit and `publication_doi`.
 - `{query}` matches collection ids as a case-insensitive substring, across the whole
-  catalog unless `taxon`/`type` narrow it. An exact id is listed first.
+  catalog unless `taxon`/`type` narrow it. An exact id is listed first. A query no id
+  contains is tried as a collection written as a gene ID carries it, a data type and a
+  taxon, and the reply says which matched.
+- A `collection` argument written as a gene ID carries it (`glyma.Wm82.gnm4.ann1`) is
+  accepted wherever exactly one collection fits.
 
 ### lis_files
 - The collection's whole catalog record, then its files.
@@ -121,7 +125,7 @@ do not retrieve: they hand back URLs, sequence names and region strings for `fas
 ### lis_gene
 - `{gene, collection?}` accepts an exact ID, the same name without its first token as a
   genus mine spells it (`GHMM2H` for `Arahy.GHMM2H`, resolved only when one gene
-  matches), a curated symbol (`GmNARK`) or a superseded ID from the collection's synonym
+  matches), a curated symbol (species-prefixed, as LIS curates them) or a superseded ID from the collection's synonym
   file (`Glyma01g00210`); the reply says which route
   resolved it, and a miss lists every route and whether it ran. An ID from another
   assembly is not a synonym.
@@ -151,9 +155,9 @@ the same selector can be reused later. Exactly one of:
 
 - `{"ids": [...], "collection"?: "<annotation>"}`: up to 200 IDs, curated symbols or
   superseded IDs. `collection` is needed unless an ID is fully qualified.
-- `{"region": "glyma.Wm82.gnm4.Gm12:2800000-3000000"}`: genes whose coding extent overlaps
+- `{"region": "glyma.Wm82.gnm4.Gm11:6700000-6800000"}`: genes whose coding extent overlaps
   it. If the assembly has several annotations, the reply lists them for you to choose.
-- `{"family": "legume.fam3.10524", "collection": "<annotation>"}`: the family's members
+- `{"family": "<legume.fam3 or legfed_v1_0 id>", "collection": "<annotation>"}`: the family's members
   in that annotation, read from its own assignment file, so the list is complete.
 - `{"ncbi": ["LOC112749796"], "collection": "<annotation>"}`: NCBI Gene IDs placed by
   locus where NCBI annotates the same assembly (matched by identical sequence length;
@@ -233,7 +237,7 @@ Counts differ between mines for the same question, and a genus mine's counts are
 ones its web pages show. Name the mine with any count you report.
 
 ### Reading a reply
-- **A bare gene name matches every assembly that has it** (`Glyma.12G040000` in gnm2,
+- **A bare gene name matches every assembly that has it** (`Glyma.11G089400` in gnm2,
   gnm4, gnm6). Read the assembly column and pass `assembly` to pick one.
 - **Empty results say which case applies**: "no gene matching X" (wrong ID, assembly or
   species) versus "X exists … but has no <kind> there", a real absence for that gene.
@@ -243,7 +247,7 @@ ones its web pages show. Name the mine with any count you report.
   description contains a phrase. Use full product names, not abbreviations: matching
   is by substring, and the reply flags rows where the phrase occurs only
   inside a longer word. With `taxon`, families are those with members in it. Families
-  come largest first.
+  come largest first. A gene name that no description contains is also tried as a name.
 - `mine_search`: a mine's own keyword search, as its search box runs it: whole words in
   every indexed class and field (quoted phrases, OR, AND NOT, trailing `*`), with the
   total and counts by category and organism, per mine. `taxon` narrows to that
@@ -251,7 +255,10 @@ ones its web pages show. Name the mine with any count you report.
   `mine_gene_search`'s substring match, which also takes longer words that contain the
   phrase.
 - `mine_gene_symbol`: symbol to gene IDs, with synopsis and DOIs: the catalog's curated
-  record, then every mine that holds symbols for the genus.
+  record, then every mine that holds symbols for the genus. A name no symbol record holds
+  (a locus name, a synonym) goes on to the mines' identifier lookup, which matches what a
+  mine's list upload does, and to the name with the species' symbol prefix (needs a
+  species `taxon`). A synonym may resolve on one assembly only.
 - `mine_gene_proteins`, `mine_gene_families`, `mine_gene_ontology`:
   per-gene records.
 - `mine_gene_expression`: values per sample with each study's unit. Compare only
@@ -262,7 +269,8 @@ ones its web pages show. Name the mine with any count you report.
   For one annotation's members with loci, a `family` selector in `lis_gene` is faster.
 - `mine_trait_qtls`, `mine_trait_gwas`, `mine_marker_position`: need `taxon`, because this
   data exists only in genus mines. A species with no mine is reported as such; its data,
-  if any, is in the Data Store (`lis_find`).
+  if any, is in the Data Store (`lis_find`). A trait that matches nothing lists the
+  mine's trait names that share a word with it, and the most common ones.
 
 ## Indexed files
 

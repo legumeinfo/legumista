@@ -5,6 +5,7 @@ response cache.
 No network: `_get` is stubbed with a fake mine that records the URLs it was asked for, so
 these pin OUR query construction and result handling rather than the mine's uptime."""
 import json
+import re
 import sys
 import urllib.parse
 
@@ -145,8 +146,10 @@ def mine(monkeypatch):
             return "5.0.0"
         if "format=count" in url:
             return state["count"]
-        return json.loads(json.dumps(state["body"] if state["body"] is not None
-                                     else default_body()))
+        body = state["body"]
+        if callable(body):      # a different answer per query, chosen from the URL
+            body = body(url)
+        return json.loads(json.dumps(body if body is not None else default_body()))
 
     monkeypatch.setattr(M, "_get", fake_get)
     monkeypatch.setattr(M, "_validate_url", lambda u: None)
@@ -435,6 +438,115 @@ def test_gene_symbol_requires_a_symbol(mine):
     assert "missing 'symbol'" in M._gene_symbol({"symbol": ""})
 
 
+# --- names no symbol record holds -----------------------------------------------------
+def _by_query(symbols=(), lookup=(), fail_lookup_in=()):
+    """A fake mine body per query: GeneFunction.symbol rows for the names in `symbols`,
+    LOOKUP rows for the names in `lookup` (a gnm2 copy only, as a synonym often is), and
+    a failed LOOKUP in the mines named in `fail_lookup_in`."""
+    def body(url):
+        xml, _ = _parse(url)
+        mine = url.split("/service/")[0].rsplit("/", 1)[-1]
+        value = re.search(r'op="(?:=|LOOKUP)" value="([^"]+)"', xml).group(1)
+        if 'path="GeneFunction.symbol"' in xml:
+            rows = [[value, "", "Glyma.01G000100", "glyma.Wm82.gnm4.ann1.Glyma.01G000100",
+                     "", ""]] if value in symbols else []
+            return {"wasSuccessful": True, "columnHeaders": ["GeneFunction > Symbol"] * 6,
+                    "results": rows}
+        if 'op="LOOKUP"' in xml:
+            if mine in fail_lookup_in:
+                return {"wasSuccessful": False, "results": [], "error": "boom"}
+            rows = [["Glyma.02G000200", "gnm2", "ann1",
+                     "glyma.Wm82.gnm2.ann1.Glyma.02G000200", "kinase"]] \
+                if value in lookup else []
+            return {"wasSuccessful": True, "columnHeaders": ["Gene > Name"] * 5,
+                    "results": rows}
+        raise AssertionError(f"unexpected query {xml}")
+    return body
+
+
+def _lookups(mine):
+    return [x for x in (_parse(u)[0] for u in mine["urls"]) if 'op="LOOKUP"' in x]
+
+
+def test_a_found_symbol_makes_no_identifier_lookup(mine):
+    """The symbol routes answer as before; the lookup is only for a name they miss."""
+    mine["body"] = _by_query(symbols={"Abc1"})
+    out = M._gene_symbol({"symbol": "Abc1", "taxon": "Glycine max"})
+    assert "Glyma.01G000100" in out
+    assert not _lookups(mine)
+
+
+def test_a_locus_name_resolves_through_the_identifier_lookup(mine):
+    """A mine's list upload resolves synonyms that no symbol record holds; this tool must
+    reach them too, and say the match came from that lookup and which assembly it is."""
+    mine["body"] = _by_query(lookup={"Abc1"})
+    out = M._gene_symbol({"symbol": "Abc1", "taxon": "Glycine max"})
+    assert "identifier lookup" in out and "list upload" in out
+    assert "glyma.Wm82.gnm2.ann1.Glyma.02G000200" in out and "gnm2" in out
+    assert any('path="Gene" op="LOOKUP" value="Abc1"' in x for x in _lookups(mine))
+
+
+def test_a_miss_retries_with_the_species_symbol_prefix(mine):
+    """LIS symbols carry a species prefix; a bare locus name misses them."""
+    mine["body"] = _by_query(symbols={"CaAbc1"})
+    out = M._gene_symbol({"symbol": "Abc1", "taxon": "Cicer arietinum"})
+    assert "With Cicer arietinum's symbol prefix, 'CaAbc1', as a symbol" in out
+    assert "Glyma.01G000100" in out
+
+
+def test_a_miss_reports_both_fallbacks_when_both_find_genes(mine):
+    """A synonym and a prefixed curated symbol can both answer; the second is often the
+    better one (fully qualified, current assembly), so neither may hide the other."""
+    mine["body"] = _by_query(symbols={"GmAbc1"}, lookup={"Abc1"})
+    out = M._gene_symbol({"symbol": "Abc1", "taxon": "Glycine max"})
+    assert out.index("identifier lookup for 'Abc1'") < out.index("'GmAbc1', as a symbol")
+    assert "glyma.Wm82.gnm2.ann1.Glyma.02G000200" in out and "Glyma.01G000100" in out
+
+
+def test_a_prefixed_name_is_not_prefixed_again(mine):
+    mine["body"] = _by_query()
+    M._gene_symbol({"symbol": "CaAbc1", "taxon": "Cicer arietinum"})
+    assert not any("CaCaAbc1" in u for u in mine["urls"])
+
+
+def test_a_miss_names_every_route_it_checked(mine):
+    """A miss reports what was checked, so a reader knows what 'none' covers."""
+    mine["body"] = _by_query()
+    out = M._gene_symbol({"symbol": "Abc1", "taxon": "Cicer arietinum"})
+    assert out.startswith("No gene named 'Abc1' in Cicer arietinum.")
+    for route in ("curated LIS symbols", "GeneFunction.symbol", "identifier lookup",
+                  "symbol records for 'CaAbc1'"):
+        assert route in out
+    assert "not a confirmed absence" not in out
+
+
+def test_without_a_species_the_prefix_is_not_guessed(mine):
+    mine["body"] = _by_query()
+    out = M._gene_symbol({"symbol": "Abc1"})
+    assert "was not tried: it needs a species taxon" in out
+
+
+def test_a_prefix_hit_does_not_hide_a_failed_check_of_the_bare_name(mine):
+    """The bare name's mine checks failed, so it was never shown to name no gene."""
+    def body(url):
+        xml, _ = _parse(url)
+        if 'value="Abc1"' in xml:
+            return {"wasSuccessful": False, "results": [], "error": "boom"}
+        return _by_query(symbols={"GmAbc1"})(url)
+    mine["body"] = body
+    out = M._gene_symbol({"symbol": "Abc1", "taxon": "Glycine max"})
+    assert "some checks did not complete" in out and "symbol records for 'Abc1'" in out
+    assert "With Glycine max's symbol prefix, 'GmAbc1'" in out
+
+
+def test_a_failed_lookup_is_not_reported_as_absence(mine):
+    """A failure is not a finding: a mine that could not answer leaves the miss open."""
+    mine["body"] = _by_query(fail_lookup_in={"legumemine"})
+    out = M._gene_symbol({"symbol": "Abc1", "taxon": "Glycine max"})
+    assert "not a confirmed absence" in out
+    assert "identifier lookup for 'Abc1': error: legumemine rejected the query" in out
+
+
 # --- orthologs ------------------------------------------------------------------------
 def test_family_members_resolves_gene_to_family_first(mine, monkeypatch):
     """The caller asks for a gene's homologs — needing the family id up front would be
@@ -720,6 +832,108 @@ def test_taxon_scopes_the_curated_lookup(mine, catalog):
     assert "curated LIS catalog" not in out and mine["urls"]
 
 
+# --- a description search for a gene name ---------------------------------------------
+def _search_then_names(symbols=()):
+    def body(url):
+        xml, _ = _parse(url)
+        if 'path="Gene.description"' in xml:
+            return {"wasSuccessful": True, "columnHeaders": ["Gene > Description"],
+                    "results": []}
+        return _by_query(symbols=symbols)(url)
+    return body
+
+
+def test_a_name_like_description_miss_is_tried_as_a_gene_name(mine):
+    """Descriptions rarely carry gene names; a name searched there is also resolved."""
+    mine["body"] = _search_then_names(symbols={"Abc1"})
+    out = M._gene_search({"query": "Abc1", "taxon": "Glycine max"})
+    assert "no genes in" in out
+    assert "'Abc1' also resolves as a gene name" in out and "Glyma.01G000100" in out
+
+
+def test_a_word_or_a_family_search_is_not_tried_as_a_name(mine):
+    mine["body"] = _search_then_names(symbols={"kinase", "Abc1"})
+    assert "also resolves" not in M._gene_search({"query": "kinase"})
+    mine["body"] = {"wasSuccessful": True, "columnHeaders": ["x"], "results": []}
+    assert "also resolves" not in M._gene_search({"query": "Abc1", "search": "families"})
+
+
+def test_a_name_that_resolves_nowhere_adds_nothing(mine):
+    mine["body"] = _search_then_names()
+    out = M._gene_search({"query": "Abc1", "taxon": "Glycine max"})
+    assert "also resolves" not in out and "No gene named" not in out
+
+
+# --- trait misses list the mine's trait names -----------------------------------------
+_TRAITS = [{"item": "SCN", "count": 40}, {"item": "Seed protein", "count": 30},
+           {"item": "First flower", "count": 12}]
+
+
+def _trait_body(summary=_TRAITS, fail=False):
+    """The trait search finds nothing; the whole trait column holds `summary`'s names,
+    each on `count` rows."""
+    def body(url):
+        xml, _ = _parse(url)
+        if 'op="CONTAINS"' in xml:
+            return {"wasSuccessful": True, "columnHeaders": ["QTL > Trait > Name"],
+                    "results": []}
+        if fail:
+            return {"wasSuccessful": False, "error": "boom"}
+        rows = [[t["item"], i] for t in summary for i in range(t["count"])]
+        return {"wasSuccessful": True, "columnHeaders": ["Trait > Name", "Id"],
+                "results": rows}
+    return body
+
+
+def _column_requests(mine, root):
+    return [u for u in mine["urls"] if f'view="{root}.trait.name {root}.id"' in _parse(u)[0]]
+
+
+def test_a_trait_miss_lists_the_names_that_share_a_word(mine):
+    """Trait names are often codes or short forms; the miss shows the mine's own names
+    near the query, so the next call can use one."""
+    mine["body"] = _trait_body()
+    out = M._trait_qtls({"trait": "flowering", "taxon": "Glycine max"})
+    assert "no trait name contains 'flowering'" in out
+    assert out.index("sharing a word") < out.index("First flower (12)") < out.index("Most common")
+    assert "Most common of its 3 trait names (QTLs each): SCN (40), Seed protein (30)" in out
+    assert _column_requests(mine, "QTL")
+
+
+def test_a_trait_miss_with_no_near_name_lists_the_commonest(mine):
+    mine["body"] = _trait_body()
+    out = M._trait_qtls({"trait": "cyst nematode", "taxon": "Glycine max"})
+    assert "None of glycinemine's 3 trait names shares a word" in out
+    assert out.index("SCN (40)") < out.index("Seed protein (30)") < out.index("First flower")
+
+
+def test_trait_matching_needs_real_shared_words(mine):
+    """'cyst' is not 'Cys' (cysteine), and more shared words rank first."""
+    mine["body"] = _trait_body([{"item": "Seed Cys", "count": 9},
+                                {"item": "Soybean mosaic virus", "count": 50},
+                                {"item": "Soybean cyst nematode", "count": 2}])
+    out = M._trait_qtls({"trait": "soybean cyst nematode", "taxon": "Glycine max"})
+    shared = out.split("Most common")[0]
+    assert "Seed Cys" not in shared
+    assert shared.index("Soybean cyst nematode") < shared.index("Soybean mosaic virus")
+
+
+def test_the_gwas_tool_lists_its_own_trait_names(mine):
+    mine["body"] = _trait_body()
+    out = M._trait_gwas({"trait": "flowering", "taxon": "Glycine max"})
+    assert _column_requests(mine, "GWASResult") and "associations each" in out
+
+
+def test_a_failed_trait_listing_is_reported_and_retried(mine):
+    """A failure is not a finding, and is never cached."""
+    mine["body"] = _trait_body(fail=True)
+    out = M._trait_qtls({"trait": "flowering", "taxon": "Glycine max"})
+    assert "trait names failed" in out
+    before = len(_column_requests(mine, "QTL"))
+    M._trait_names("glycinemine", "QTL")
+    assert len(_column_requests(mine, "QTL")) == before + 1
+
+
 # --- the GWAS -> lis_files bridge -----------------------------------------------------
 def _gwas_body():
     return {"wasSuccessful": True,
@@ -762,7 +976,7 @@ def test_the_bridge_is_absent_when_there_are_no_rows(mine, catalog):
     """An empty result must not carry a hand-off to a collection nobody named."""
     mine["body"] = {"wasSuccessful": True, "columnHeaders": ["x"], "results": []}
     out = M._trait_gwas({"trait": "nothing", "taxon": "Glycine max"})
-    assert "lis_files" not in out and "no matches" in out
+    assert "lis_files" not in out and "no trait name contains 'nothing'" in out
 
 
 # --- hardening prototype: empty results, caps, target taxon ---------------------------

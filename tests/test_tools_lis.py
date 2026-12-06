@@ -7,6 +7,7 @@ catalog. Those two reads are stubbed here, so the whole file is network-free.
 """
 import json
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -251,6 +252,30 @@ def test_find_query_puts_an_exact_id_first_and_honours_type(catalog):
     assert out.index("Wm82.gnm4.ann1.T8TQ") < out.index("path:")
 
 
+def test_find_miss_on_a_collection_built_from_a_gene_id_names_it(catalog):
+    out = _find(query="glyma.Wm82.gnm4.ann1")
+    assert "Written as a gene ID carries it" in out and "Wm82.gnm4.ann1.T8TQ" in out
+
+
+def test_find_miss_on_a_data_type_lists_that_type(catalog):
+    for q in ("genomes", "genome"):
+        out = _find(query=q)
+        assert "'genomes' is a data type" in out, q
+        assert "Wm82.gnm4.4PTR" in out and "G19833.gnm2.fC0g" in out
+        assert "Wm82.gnm4.ann1.T8TQ" not in out
+
+
+def test_find_miss_on_a_taxon_name_lists_the_taxon(catalog):
+    out = _find(query="Glycine max")
+    assert "names a taxon, Glycine max; pass it as 'taxon'" in out
+
+
+def test_find_miss_on_a_gene_id_says_what_resolves_one(catalog):
+    out = _find(query="Glyma.19G194300")
+    assert "reads as a gene ID" in out and "lis_gene" in out
+    assert "names a taxon" not in out
+
+
 def test_find_unknown_type_lists_the_real_ones(catalog):
     out = _find(taxon="Glycine max", type="nonesuch")
     assert "no collections" in out and "annotations" in out
@@ -364,6 +389,48 @@ def test_files_accepts_path_url_and_bare_id(catalog):
     by_url = L._files({"collection": f"{DS}/{ANN}"})
     by_id = L._files({"collection": "Wm82.gnm4.ann1.T8TQ"})
     assert by_path == by_url == by_id
+
+
+def test_files_accepts_the_forms_agents_build_from_a_gene_id(catalog):
+    """Agents write the annotation as it appears inside a gene ID, with the species
+    abbreviation and without the 4-character key. One collection fits each of these, so
+    each names it; refusing them was the commonest empty reply in benchmark runs."""
+    by_id = L._files({"collection": "Wm82.gnm4.ann1.T8TQ"})
+    for spec in ("glyma.Wm82.gnm4.ann1", "Wm82.gnm4.ann1", "glyma.Wm82.gnm4.ann1.T8TQ",
+                 "Glycine/max/annotations/glyma.Wm82.gnm4.ann1",
+                 "Glycine/max/annotations/Wm82.gnm4.ann1"):
+        assert L._files({"collection": spec}) == by_id, spec
+
+
+def test_a_built_form_without_its_key_names_only_the_level_it_stops_at(catalog):
+    """'Wm82.gnm4' names the genome, never an annotation on it; 'Wm82' names nothing."""
+    assert "collection: Wm82.gnm4.4PTR" in L._files({"collection": "Wm82.gnm4"})
+    assert "no collection with id 'Wm82'" in L._files({"collection": "Wm82"})
+    assert "no collection with id" in L._files({"collection": "phavu.Wm82.gnm4.ann1"})
+
+
+def test_gene_accepts_a_collection_written_as_a_gene_id_prefix(catalog):
+    out = L._gene({"gene": "Glyma.12G040000", "collection": "glyma.Wm82.gnm4.ann1"})
+    assert "Wm82.gnm4.ann1.T8TQ" in out and "2,875,801-2,879,231" in out
+
+
+def test_match_collections_reports_every_fit_when_several_do():
+    ctl = SimpleNamespace(collections=[
+        {"id": "A17.gnm5.ann1.AAAA", "path": "Medicago/truncatula/annotations/A17.gnm5.ann1.AAAA",
+         "scientific_name_abbrev": "medtr"},
+        {"id": "A17.gnm5.ann1.BBBB", "path": "Medicago/truncatula/annotations/A17.gnm5.ann1.BBBB",
+         "scientific_name_abbrev": "medtr"}])
+    hits, exact = C.match_collections(ctl, "medtr.A17.gnm5.ann1")
+    assert len(hits) == 2 and not exact
+
+
+def test_an_ambiguous_built_form_lists_the_candidates(catalog, monkeypatch):
+    ctl = C.controller()
+    twin = dict(next(c for c in ctl.collections if c["id"] == "Wm82.gnm4.ann1.T8TQ"),
+                id="Wm82.gnm4.ann1.ZZZZ", path="Glycine/max/annotations/Wm82.gnm4.ann1.ZZZZ")
+    monkeypatch.setattr(ctl, "collections", list(ctl.collections) + [twin])
+    out = L._files({"collection": "glyma.Wm82.gnm4.ann1"})
+    assert "ambiguous (2 matches)" in out and "Wm82.gnm4.ann1.ZZZZ" in out
 
 
 def test_files_rejects_a_non_collection_path(catalog):

@@ -47,7 +47,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 from .results import count_phrase, fail
 from .tool import Tool
-from .tools_catalog import catalog_stamp, catalog_unavailable, controller, resolve_taxon
+from .tools_catalog import (catalog_stamp, catalog_unavailable, controller,
+                            match_collections, resolve_taxon)
 from .tools_native import MAX_CHARS, _cap, _get_bytes, _validate_url
 
 MAX_RESULTS = int(os.environ.get("LEGUMISTA_LIS_MAX_RESULTS", "10"))
@@ -121,19 +122,24 @@ def _lookup(spec):
         return None, identifier
     if path is not None:
         record = ctl.get_collection(path)
-        if record is None:
+        if record is not None:
+            return record, None
+        matches, _exact = match_collections(ctl, identifier, path.rsplit("/", 1)[0])
+        if len(matches) == 1:
+            return matches[0], None
+        if not matches:
             return None, (f"no collection at {path!r} in the catalog. "
                           f"{catalog_stamp(ctl)} Use lis_find to list what exists.")
-        return record, None
-    matches = [c for c in ctl.collections if c["id"] == identifier]
-    if not matches:
-        return None, (f"no collection with id {identifier!r} in the catalog. "
-                      f"{catalog_stamp(ctl)}")
-    if len(matches) > 1:
-        paths = ", ".join(m["path"] for m in matches[:5])
-        return None, (f"{identifier!r} is ambiguous ({len(matches)} matches): {paths}. "
-                      "Pass the full path.")
-    return matches[0], None
+    else:
+        matches, _exact = match_collections(ctl, identifier)
+        if not matches:
+            return None, (f"no collection with id {identifier!r} in the catalog. "
+                          f"{catalog_stamp(ctl)} Use lis_find to list what exists.")
+        if len(matches) == 1:
+            return matches[0], None
+    shown = ", ".join(m["path"] for m in matches[:5])
+    return None, (f"{identifier!r} is ambiguous ({len(matches)} matches): {shown}. "
+                  "Pass one of these paths.")
 
 
 # --- lis_find -------------------------------------------------------------------------
@@ -145,7 +151,8 @@ def _find(args) -> str:
     species = (args.get("species") or "").strip()
     taxon = (args.get("taxon") or "").strip()
     ctype = (args.get("type") or "").strip()
-    query = (args.get("query") or "").strip().lower()
+    raw_query = (args.get("query") or "").strip()
+    query = raw_query.lower()
     limit = max(1, min(int(args.get("max_results") or MAX_RESULTS), 25))
 
     # Resolve whatever naming the caller used (Latin name in any case, abbreviation,
@@ -157,7 +164,10 @@ def _find(args) -> str:
         if not match.ok:
             return f"{match.problem()}\n{catalog_stamp(ctl)}"
         genus, species, note = match.genus, match.species, match.note()
-    out = _find_resolved(ctl, genus, species, ctype, query, limit)
+    if query:
+        out = _search(ctl, genus, species, ctype, raw_query, limit)
+    else:
+        out = _find_resolved(ctl, genus, species, ctype, query, limit)
     return f"{note}\n{out}" if note else out
 
 
@@ -184,11 +194,18 @@ def _collection_lines(record, with_taxon=False):
     return lines
 
 
-def _search(ctl, genus, species, ctype, query, limit) -> str:
+# A gene name or ID: a chromosome number then G and digits (Glyma.19G194300,
+# Medtr5g019040, Phvul.002G143400), or a fully qualified gene ID.
+_GENE_LIKE_RE = re.compile(r"\d[gG]\d{3,}")
+
+
+def _search(ctl, genus, species, ctype, raw_query, limit) -> str:
     """Collections whose id contains `query`, in whatever scope was given: the whole
     catalog when no taxon was. A query used to be read only after a taxon and a type, so
     a bare collection id came back as the list of genera, and an agent holding a full
-    id hunted through species for it."""
+    id hunted through species for it. A miss is tried as what agents put there instead:
+    a collection as a gene ID carries it, a data type, a taxon."""
+    query = raw_query.lower()
     stamp = catalog_stamp(ctl)
     scope = [c for c in ctl.collections
              if (not genus or c["genus"] == genus)
@@ -198,8 +215,7 @@ def _search(ctl, genus, species, ctype, query, limit) -> str:
              or "the whole catalog")
     hits = [c for c in scope if query in c["id"].lower()]
     if not hits:
-        return (f"no collection id contains {query!r} in {where} (ids matched as a "
-                f"case-insensitive substring). {stamp}")
+        return _search_miss(ctl, genus, species, ctype, raw_query, limit, scope, where)
     hits.sort(key=lambda c: (c["id"].lower() != query, c["path"]))
     shown = hits[:limit]
     lines = [f"{count_phrase(len(shown), len(hits), 'collection(s)')} whose id contains "
@@ -211,6 +227,40 @@ def _search(ctl, genus, species, ctype, query, limit) -> str:
                      "see the rest.")
     lines.append(stamp)
     return _cap("\n".join(lines))
+
+
+def _search_miss(ctl, genus, species, ctype, raw_query, limit, scope, where) -> str:
+    stamp = catalog_stamp(ctl)
+    miss = (f"no collection id contains {raw_query.lower()!r} in {where} (ids matched as a "
+            "case-insensitive substring).")
+    ids = {c["id"] for c in scope}
+    built = [c for c in match_collections(ctl, raw_query)[0] if c["id"] in ids]
+    if built:
+        lines = [miss + f" Written as a gene ID carries it, {raw_query!r} names "
+                 f"{count_phrase(len(built[:limit]), len(built), 'collection(s)')}:"]
+        for record in built[:limit]:
+            lines += _collection_lines(record, with_taxon=True)
+        return _cap("\n".join(lines + [stamp]))
+    types = {c["type"] for c in ctl.collections}
+    as_type = next((t for t in (raw_query.lower(), raw_query.lower() + "s") if t in types), "")
+    if as_type and not ctype:
+        listed = [c for c in scope if c["type"] == as_type]
+        lines = [miss + f" {as_type!r} is a data type; its collections in {where}: "
+                 f"{count_phrase(len(listed[:limit]), len(listed), 'collection(s)')}"]
+        for record in sorted(listed, key=lambda c: c["path"])[:limit]:
+            lines += _collection_lines(record, with_taxon=not (genus and species))
+        return _cap("\n".join(lines + [stamp]))
+    if not genus and not _GENE_LIKE_RE.search(raw_query):
+        match = resolve_taxon(raw_query, ctl)
+        if match.ok:
+            sp = "" if match.species == "GENUS" else match.species
+            listing = _find_resolved(ctl, match.genus, sp, ctype, "", limit)
+            return (miss + f" {raw_query!r} names a taxon, {match.genus} {sp}".rstrip()
+                    + "; pass it as 'taxon'. Its listing:\n" + listing)
+    if _GENE_LIKE_RE.search(raw_query) or _QUALIFIED_GENE_RE.match(raw_query):
+        miss += (" It reads as a gene ID, which no collection id contains: lis_gene "
+                 "resolves gene IDs and symbols.")
+    return f"{miss} {stamp}"
 
 
 def _find_resolved(ctl, genus, species, ctype, query, limit) -> str:
@@ -423,7 +473,7 @@ def _annotation_for_gene(gene, collection):
     if not match:
         return None, ("error: pass 'collection' (a path or id from lis_find), or a "
                       "fully qualified gene ID like "
-                      "'glyma.Wm82.gnm4.ann1.Glyma.12G040000'.")
+                      "'glyma.Wm82.gnm4.ann1.Glyma.11G089400'.")
     abbrev, stem = match.group("abbrev"), match.group("stem")
     # The qualified ID carries the annotation stem but not the 4-character key, so the
     # key comes from the catalog -- this used to mean listing a directory.

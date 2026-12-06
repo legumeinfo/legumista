@@ -315,7 +315,7 @@ def _browser_link(args):  # noqa: C901 - one branch per input form and view
         match = G._GENOME_PREFIX_RE.match(contig or "")
         if not match or lo is None:
             return fail("'region' must be 'contig:start-end' with an LIS contig name, e.g. "
-                        "'glyma.Wm82.gnm4.Gm12:2870000-2890000'.")
+                        "'glyma.Wm82.gnm4.Gm11:6750000-6770000'.")
         assembly = match.group(1)
         records = G._annotations_for_genome(assembly)
         if ctl is not None and not records and not any(
@@ -519,7 +519,7 @@ def browser_tools() -> list:
             "genes": G.SELECTOR_SCHEMA,
             "region": {"type": "string",
                        "description": "Or a region instead of genes: "
-                                      "'glyma.Wm82.gnm4.Gm12:2870000-2890000' (1-based)."},
+                                      "'glyma.Wm82.gnm4.Gm11:6750000-6770000' (1-based)."},
             "tracks": {"type": "array", "items": {"type": "string"},
                        "description": "JBrowse track IDs to show; default: the "
                                       "annotation's gene models."},

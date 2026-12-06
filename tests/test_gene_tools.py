@@ -272,6 +272,17 @@ def test_region_selector_infers_the_annotation_and_keeps_genome_order(world):
     assert G.resolve({"region": f"{GM12}:1-1450"}).genes == sel.genes   # deterministic
 
 
+def test_a_region_on_a_contig_without_genes_names_the_real_contigs(world):
+    """Each assembly names its chromosomes its own way; a miss gives the real names, and
+    the one with the same number, rather than a rule the caller already followed."""
+    err = G.resolve({"region": "glyma.Wm82.gnm4.Chr12:1-1450", "collection": "Wm82.gnm4.ann1.T8TQ"}).error
+    assert err.startswith("error: no gene of ") and "'glyma.Wm82.gnm4.Chr12'" in err
+    assert f"chromosomes are named {GM12}, {GM13}." in err
+    assert f"The one numbered 12 is '{GM12}'." in err
+    err = G.resolve({"region": "glyma.Wm82.gnm4.Chr99:1-10", "collection": "Wm82.gnm4.ann1.T8TQ"}).error
+    assert "numbered" not in err
+
+
 def test_a_region_on_an_assembly_with_two_annotations_asks_which(world):
     """Two annotations of one assembly name different genes for the same region (peanut
     Tifrunner gnm2 has ann1 and ann2). The tool must not choose for the caller, and
