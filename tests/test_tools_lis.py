@@ -992,3 +992,5 @@ def test_one_gene_reply_lists_its_neighbours(catalog):
     out = L._gene({"gene": "Glyma.12G040000", "collection": ANN})
     assert "neighbours: the 1 gene(s) before and 0 after it on glyma.Wm82.gnm4.Gm12" in out
     assert "Peroxidase superfamily protein" in out
+    # the collection's DOI still closes the gene's own entry, after the neighbours
+    assert out.index("neighbours:") < out.index("publication_doi: 10.1111/tpj.14500")
