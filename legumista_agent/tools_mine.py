@@ -1184,6 +1184,8 @@ def _gene_key(gene_id):
 
 
 OTHER_ANNOTATIONS_GENES = 10    # candidate genes placed on their strain's other annotations
+COMPOUND_SYMBOLS_MAX = 10       # genes listed under "longer symbols that contain the name"
+_SYMBOL_PARTS = re.compile(r"[-/_]")
 
 
 def _same_strain_annotations(gene_id):
@@ -1285,6 +1287,115 @@ def _symbols_on_genes(args, gene_ids, genus_hint=""):
             gene = back.get(str(row[1]).lower(), str(row[1]).lower())
             found.setdefault(gene, set()).add(str(row[0]))
     return found, (text if _unsettled(text) else "")
+
+
+def _descriptions_on_genes(args, gene_ids, genus_hint=""):
+    """The mines' description of each of `gene_ids` (fully qualified), in one query per
+    mine, each ID also sent as another mine may spell it.
+    -> {gene ID as given, lowercased: first clause of its description}."""
+    spelled = {}
+    for gene in gene_ids:
+        for form in [gene] + _other_spellings(gene):
+            spelled.setdefault(form, gene.lower())
+    back = {form.lower(): gene for form, gene in spelled.items()}
+    rows = []
+    scoped = {k: v for k, v in args.items() if k in ("taxon", "genus")}
+    _execute({**scoped, "symbol": f"{len(gene_ids)} gene ID(s)"}, "Descriptions of the genes found",
+             ["Gene.primaryIdentifier", "Gene.description"],
+             [("Gene.primaryIdentifier", "ONE OF", sorted(spelled))],
+             assembly_col=None, subject_key="symbol", genus_hint=genus_hint,
+             on_empty=_empty_hook({}, "Descriptions"), sink=rows)
+    found = {}
+    for row in rows:
+        if len(row) >= 2 and row[0] and row[1]:
+            gene = back.get(str(row[0]).lower(), str(row[0]).lower())
+            found.setdefault(gene, str(row[1]).split(";")[0].strip())
+    return found
+
+
+def _symbol_parts(symbol):
+    """A symbol's hyphen-, slash- and underscore-separated parts, lowercased."""
+    return [p for p in _SYMBOL_PARTS.split((symbol or "").lower()) if p]
+
+
+def _contains_name(candidate, names):
+    """True when `candidate` is a longer symbol with one of `names` (lowercased) as a
+    whole part: GmPHT1-4 for 'gmpht1', GmFAD3-1a for 'gmfad3'; never the name itself, and
+    never a name only inside a part (GmAAT for 'aat')."""
+    parts = _symbol_parts(candidate)
+    return len(parts) > 1 and candidate.lower() not in names and any(n in parts for n in names)
+
+
+def _compound_symbols(args, names):
+    """Curated symbols and mine symbol records that hold one of `names` as a whole part
+    of a longer symbol: compound names such as GmPHT1-4 or GmFAD3-1a, which a lookup of
+    the name itself does not reach. -> (block text, failure text); "" when none."""
+    wanted = {n.lower() for n in names if n}
+    if not wanted:
+        return "", ""
+    found = OrderedDict()   # symbol, lowercased -> {"spelling", "genes": {gene: {how}}, "doi", "synopsis"}
+
+    def note(gene, symbol, how, doi="", synopsis=""):
+        entry = found.setdefault(symbol.lower(), {"spelling": symbol, "genes": OrderedDict(),
+                                                  "doi": "", "synopsis": ""})
+        if entry["spelling"].islower() and not symbol.islower():
+            entry["spelling"] = symbol      # the catalog lowercases; a mine row keeps case
+        entry["genes"].setdefault(gene, set()).add(how)
+        entry["doi"] = entry["doi"] or doi
+        entry["synopsis"] = entry["synopsis"] or synopsis
+
+    ctl = tools_catalog.controller()
+    if ctl is not None:
+        abbrev = _abbrev_for_taxon(ctl, (args.get("taxon") or args.get("genus") or "").strip())
+        for ab, symbols in (ctl.document.get("gene_symbols") or {}).items():
+            if abbrev and ab != abbrev:
+                continue
+            for key, record in (symbols or {}).items():
+                gene = str((record or {}).get("gene") or "")
+                if gene and _contains_name(key, wanted):
+                    note(gene, _symbol_spelling(key, record), "curated",
+                         str(record.get("doi") or ""), str(record.get("synopsis") or ""))
+    rows, failure = [], ""
+    base = min(wanted, key=len)
+    scoped = {k: v for k, v in args.items() if k in ("taxon", "genus")}
+    # A one-letter name ('J') would scan every symbol record in the mines for a part
+    # that short; the catalog check above still runs.
+    text = "" if len(base) < 2 else _execute({**scoped, "symbol": base}, "Longer symbols",
+                    ["GeneFunction.symbol", "GeneFunction.gene.primaryIdentifier",
+                     "GeneFunction.synopsis", "GeneFunction.publications.doi"],
+                    [("GeneFunction.symbol", "LIKE", f"*{base}*")],
+                    assembly_col=None, subject_key="symbol",
+                    on_empty=_empty_hook({}, "Longer symbols"), sink=rows)
+    if _unsettled(text):
+        failure = f"longer symbols containing {base!r} in the mines: {text}"
+    for row in rows:
+        if len(row) >= 2 and row[0] and row[1] and _contains_name(str(row[0]), wanted):
+            note(str(row[1]), str(row[0]), "mine symbol record",
+                 str(row[3] or "") if len(row) > 3 else "",
+                 str(row[2] or "") if len(row) > 2 else "")
+    if not found:
+        return "", failure
+    asked = " or ".join(repr(n) for n in names if n)
+    lines = [f"Longer symbols that contain {asked} as a part (compound names, not the name "
+             "itself; each is a different record, so weigh it on its own):"]
+
+    def curated(entry):
+        return any("curated" in how for how in entry["genes"].values())
+    ranked = sorted(found.values(), key=lambda e: (not curated(e), e["spelling"].lower()))
+    for entry in ranked[:COMPOUND_SYMBOLS_MAX]:
+        genes = sorted(entry["genes"].items(), key=lambda kv: ("curated" not in kv[1], kv[0]))
+        where = "; ".join(
+            f"{gene} ({' and '.join(h for h in ('curated', 'mine symbol record') if h in how)})"
+            for gene, how in genes)
+        doi = f", DOI {entry['doi']}" if entry["doi"] else ""
+        line = f"  {entry['spelling']} — {where}{doi}"
+        if entry["synopsis"]:
+            line += f'\n    "{entry["synopsis"][:200]}"'
+        lines.append(line)
+    if len(ranked) > COMPOUND_SYMBOLS_MAX:
+        lines.append(f"  … and {len(ranked) - COMPOUND_SYMBOLS_MAX} more symbol(s): ask for "
+                     "one by its full name.")
+    return "\n".join(lines), failure
 
 
 def _has_symbol(evidence):
@@ -1401,6 +1512,10 @@ def _evidence_summary(symbol, label, routes, args=None):
             placed[name] = _other_annotations(ids[name][0], skip_stems=stems)
     unnamed = [name for name, evidence in ranked if not _has_symbol(evidence)]
     others = _other_symbols(args, symbol, unnamed, ids, placed) if unnamed else {}
+    first = [ids[name][0] for name, _e in ranked[:OTHER_ANNOTATIONS_GENES] if ids.get(name)]
+    genera = {_gene_genus(g) for g in first} - {""}
+    described = (_descriptions_on_genes(args, first, genera.pop() if len(genera) == 1 else "")
+                 if first else {})
 
     kinds = ("curated", "mine symbol", "identifier lookup")
     for name, evidence in ranked:
@@ -1414,6 +1529,9 @@ def _evidence_summary(symbol, label, routes, args=None):
         if name in others:
             line += ". " + others[name]
         lines.append(line)
+        desc = described.get(ids[name][0].lower()) if ids.get(name) else ""
+        if desc:
+            lines.append(f"    description: {desc} (automated, from a homolog)")
         if name in placed:
             hits, notes = placed[name]
             if hits:
@@ -1478,6 +1596,10 @@ def _gene_symbol(args) -> str:
     elif not prefix:
         tried = ("; the species symbol prefix ('Ca' for Cicer arietinum) was not tried: "
                  "it needs a species taxon")
+    compound, fail = _compound_symbols(
+        args, [symbol] + ([prefix + symbol] if prefix and not symbol.lower().startswith(prefix.lower()) else []))
+    if fail:
+        failures.append(fail)
     tail = ("\n\nNot every check completed:\n" + "\n".join(failures)) if failures else ""
     # Name the mines asked, as routing chose them, so no reply implies a mine it skipped.
     asked = _join_mines(dict.fromkeys(m for root in ("GeneFunction", "Gene")
@@ -1491,6 +1613,8 @@ def _gene_symbol(args) -> str:
         summary += f"\nMines asked: {asked}.{narrow}"
         if failures:
             summary += " Some checks did not complete (see the end)."
+        if compound:
+            summary += "\n\n" + compound
         details = [f"--- {title}{_ROUTE_NOTES.get(title.split(' for ')[0], '')}:\n{text}"
                    for title, text, _m in routes]
         return _cap("\n\n".join([summary] + details) + tail)
@@ -1501,8 +1625,10 @@ def _gene_symbol(args) -> str:
            f"(GeneFunction.symbol) in {sym}; the identifier lookup (gene IDs, names, "
            f"synonyms) in {look}{tried}.{narrow}")
     if failures:
-        out += " Not every check completed, so this is not a confirmed absence." + tail
-    return _cap(out)
+        out += " Not every check completed, so this is not a confirmed absence."
+    if compound:
+        out += " Longer symbols contain it, though (below)." + "\n\n" + compound
+    return _cap(out + tail)
 
 
 _FAMILY_CAVEAT = (
@@ -1972,15 +2098,117 @@ def _trait_miss(root, title, unit):
     return hook
 
 
+MARKER_BATCH = 200      # marker names per position query, at most
+MARKER_BATCH_CHARS = 5000   # and their encoded length: GlycineMine answers 414 (URI Too
+                            # Long) past about 8 kB of query URL; 250 names reach 9 kB
+
+
+def _name_batches(names, size=None, chars=None):
+    """Split names into ONE OF batches of at most `size` names whose <value> elements,
+    URL-encoded, stay under `chars`. A name longer than `chars` gets a batch of its own."""
+    size = size or MARKER_BATCH
+    chars = chars or MARKER_BATCH_CHARS
+    batch, used = [], 0
+    for name in names:
+        cost = len(urllib.parse.quote(f"<value>{escape(name)}</value>", safe=""))
+        if batch and (len(batch) >= size or used + cost > chars):
+            yield batch
+            batch, used = [], 0
+        batch.append(name)
+        used += cost
+    if batch:
+        yield batch
+
+
+def _chromosome_number(contig):
+    """(number, label) for a chromosome ID ('glyma.Wm82.gnm4.Gm16' -> (16, 'Gm16')), or
+    None for a scaffold or anything else without a trailing number."""
+    label = str(contig or "").rsplit(".", 1)[-1]
+    if re.search(r"scaf|contig|unplaced|^sc|^un", label, re.IGNORECASE):
+        return None
+    m = re.search(r"(?:^|chr|gm|lg|ch)0*(\d+)$", label, re.IGNORECASE)
+    return (int(m.group(1)), label) if m else None
+
+
+def _marker_chromosomes(args, markers):
+    """{marker: {chromosome number: label}} from the mine's marker positions, over every
+    assembly that places the marker. -> (positions, failure text or "")."""
+    found, failure = {}, ""
+    scoped = {k: v for k, v in args.items() if k in ("taxon", "genus")}
+    names = sorted(markers)
+    for batch in _name_batches(names):
+        rows = []
+        text = _execute({**scoped, "marker": f"{len(names)} marker(s)"}, "Marker positions",
+                        ["GeneticMarker.name", "GeneticMarker.chromosome.primaryIdentifier"],
+                        [("GeneticMarker.name", "ONE OF", batch)],
+                        assembly_col=None, subject_key="marker", require_taxon=True,
+                        on_empty=_empty_hook({}, "Marker positions"), sink=rows)
+        if _unsettled(text):
+            failure = text
+        for row in rows:
+            chrom = _chromosome_number(row[1]) if len(row) > 1 else None
+            if row and row[0] and chrom:
+                found.setdefault(str(row[0]), {}).setdefault(chrom[0], chrom[1])
+    return found, failure
+
+
+def _linkage_group_placement(args):
+    """Footer for mine_trait_qtls: each linkage group placed on chromosomes by its QTLs'
+    markers. Column 6 is QTL.linkageGroup.primaryIdentifier (map:group) and column 7
+    QTL.markerNames ('a|b'), fixed by the view below."""
+    def footer(rows):
+        groups = OrderedDict()                  # map:group -> {marker names}
+        for row in rows:
+            group = str((row[6] if len(row) > 6 else "") or (row[2] if len(row) > 2 else ""))
+            markers = [m for m in str((row[7] if len(row) > 7 else "") or "").split("|") if m]
+            if group:
+                groups.setdefault(group, set()).update(markers)
+        markers = {m for ms in groups.values() for m in ms}
+        if not markers:
+            return ""
+        placed, failure = _marker_chromosomes(args, markers)
+        if failure and not placed:
+            return ("Linkage groups NOT placed on chromosomes: the marker positions could "
+                    f"not be read ({failure[:200]}).")
+        lines = ["Linkage groups placed on chromosomes by their QTLs' markers (the "
+                 "markers' positions in this mine; the mine records no group-to-chromosome "
+                 "link itself, so this is derived, and counts are shown):"]
+        for group, names in groups.items():
+            counts, labels = Counter(), {}
+            for name in names:
+                for number, label in placed.get(name, {}).items():
+                    counts[number] += 1
+                    labels.setdefault(number, label)
+            have = sum(1 for n in names if placed.get(n))
+            if not counts:
+                lines.append(f"  {group} → not placed (none of its {len(names)} marker(s) "
+                             "has a position)")
+                continue
+            ranked = counts.most_common()
+            share = f"{have} of {len(names)} marker(s) placed"
+            if len(ranked) == 1:
+                lines.append(f"  {group} → {labels[ranked[0][0]]} ({share})")
+            else:
+                split = ", ".join(f"{labels[n]} ({c})" for n, c in ranked)
+                lines.append(f"  {group} → split: {split} ({share})")
+        if failure:
+            lines.append(f"  Some marker positions could not be read: {failure[:200]}")
+        lines.append("A marker's position: mine_marker_position(marker=...).")
+        return "\n".join(lines)
+    return footer
+
+
 def _trait_qtls(args) -> str:
-    """Trait -> QTLs. Per-species mine only (see _resolve_mine)."""
+    """Trait -> QTLs, with each linkage group placed on chromosomes by its QTLs' markers.
+    Per-species mine only (see _resolve_mine)."""
     return _execute(
         args, "QTLs",
         ["QTL.trait.name", "QTL.name", "QTL.linkageGroup.name", "QTL.lod",
-         "QTL.markerR2", "QTL.qtlStudy.primaryIdentifier"],
+         "QTL.markerR2", "QTL.qtlStudy.primaryIdentifier",
+         "QTL.linkageGroup.primaryIdentifier", "QTL.markerNames"],
         [("QTL.trait.name", "CONTAINS", (args.get("trait") or "").strip())],
         assembly_col=None, subject_key="trait", require_taxon=True,
-        subject_hint="a trait name or part of one",
+        subject_hint="a trait name or part of one", footer=_linkage_group_placement(args),
         on_empty=_trait_miss("QTL", "QTLs", "QTLs"))
 
 

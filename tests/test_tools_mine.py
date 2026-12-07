@@ -443,15 +443,31 @@ def test_gene_symbol_requires_a_symbol(mine):
 
 # --- names no symbol record holds -----------------------------------------------------
 def _by_query(symbols=(), lookup=(), fail_lookup_in=(), on_genes=None, fail_on_genes_in=(),
-              lookup_gene="glyma.Wm82.gnm2.ann1.Glyma.02G000200"):
+              lookup_gene="glyma.Wm82.gnm2.ann1.Glyma.02G000200", compound=None,
+              fail_compound_in=(), descriptions=None):
     """A fake mine body per query: GeneFunction.symbol rows for the names in `symbols`,
     LOOKUP rows for the names in `lookup` (one gnm2 gene, `lookup_gene`, as a synonym
     often is), and a failed LOOKUP in the mines named in `fail_lookup_in`. The symbol
     records ON given genes (a ONE OF query) come from `on_genes`, {gene ID: [symbols]},
-    and fail in the mines named in `fail_on_genes_in`."""
+    and fail in the mines named in `fail_on_genes_in`. Longer symbols (a LIKE query) come
+    from `compound`, {symbol: gene ID}, and the genes' descriptions (a ONE OF query on
+    Gene.description) from `descriptions`, {gene ID: description}."""
     def body(url):
         xml, _ = _parse(url)
         mine = url.split("/service/")[0].rsplit("/", 1)[-1]
+        if 'op="LIKE"' in xml:
+            if mine in fail_compound_in:
+                return {"wasSuccessful": False, "results": [], "error": "boom"}
+            part = re.search(r'op="LIKE" value="\*([^"*]+)\*"', xml).group(1).lower()
+            rows = [[sym, gene, f"synopsis of {sym}", "10.1/x"]
+                    for sym, gene in (compound or {}).items() if part in sym.lower()]
+            return {"wasSuccessful": True, "columnHeaders": ["GeneFunction > Symbol"] * 4,
+                    "results": rows}
+        if 'op="ONE OF"' in xml and "Gene.description" in xml:
+            asked = set(re.findall(r"<value>([^<]+)</value>", xml))
+            rows = [[g, d] for g, d in (descriptions or {}).items() if g in asked]
+            return {"wasSuccessful": True, "columnHeaders": ["Gene > Description"] * 2,
+                    "results": rows}
         if 'op="ONE OF"' in xml:
             if mine in fail_on_genes_in:
                 return {"wasSuccessful": False, "results": [], "error": "boom"}
@@ -1646,7 +1662,8 @@ def test_a_synonym_only_gene_shows_its_curated_symbol_under_another_name(
             "names: GmNARK (curated, DOI 10.1126/science.1077937) on "
             "glyma.Wm82.gnm4.ann1.Glyma.12G040000") in head
     # one batched query per mine, covering the gene's IDs on every annotation found
-    one_of = [x for x in (_parse(u)[0] for u in mine["urls"]) if 'op="ONE OF"' in x]
+    one_of = [x for x in (_parse(u)[0] for u in mine["urls"])
+              if 'op="ONE OF"' in x and "GeneFunction.symbol" in x]
     assert one_of
     assert all("<value>glyma.Wm82.gnm4.ann1.Glyma.12G040000</value>" in x
                and "<value>glyma.Wm82.gnm2.ann1.Glyma.12G040000</value>" in x for x in one_of)
@@ -1763,3 +1780,169 @@ def test_mines_that_differ_keep_the_per_row_detail(mine, catalog, monkeypatch):
     assert "Merged: 2 distinct row(s): 0 in both, 1 legumemine only, 1 glycinemine only" in out
     assert "| legumemine" in out and "| glycinemine" in out
     assert "agree on all" not in out
+
+
+# --- longer symbols that contain the asked name (L8) -----------------------------------
+def _add_curated(symbol, gene, doi="10.1/curated", synopsis=None):
+    ctl = C.controller()
+    ctl.document.setdefault("gene_symbols", {}).setdefault("glyma", {})[symbol.lower()] = {
+        "gene": gene, "doi": doi, "synopsis": synopsis or f"{symbol} does something."}
+
+
+def test_contains_name_matches_whole_parts_only():
+    assert M._contains_name("Abc1-GmXyz", {"abc1"})
+    assert M._contains_name("GmFAD3-1a", {"gmfad3"})
+    assert M._contains_name("GmPHT1/4", {"gmpht1"})
+    assert not M._contains_name("Abc1", {"abc1"})          # the name itself
+    assert not M._contains_name("GmXyz", {"xyz"})          # only inside a part
+    assert not M._contains_name("Abc1-GmXyz", {"xyz"})
+
+
+def test_a_longer_curated_symbol_is_shown_beside_a_synonym_only_gene(mine, catalog):
+    """'Abc1' reached only a synonym, while a curated record names Abc1-GmXyz: the reply
+    shows that record, apart from the matches for the name itself."""
+    _add_curated("Abc1-GmXyz", "glyma.Wm82.gnm4.ann1.Glyma.03G000300", doi="10.1/xyz",
+                 synopsis="Abc1-GmXyz is essential for something.")
+    mine["body"] = _by_query(lookup={"Abc1"})
+    out = M._gene_symbol({"symbol": "Abc1", "taxon": "Glycine max"})
+    head = out.split("\n--- ")[0]
+    assert "1 gene(s), found by 1 of 3 route(s)" in head       # not counted as a match
+    assert "Longer symbols that contain 'Abc1' or 'GmAbc1' as a part" in head
+    assert ("Abc1-GmXyz — glyma.Wm82.gnm4.ann1.Glyma.03G000300 (curated), DOI 10.1/xyz"
+            in head)
+    assert '"Abc1-GmXyz is essential for something."' in head
+
+
+def test_a_miss_still_shows_longer_symbols_from_the_mines(mine, catalog):
+    mine["body"] = _by_query(compound={"GmFAD3-1a": "glyma.Wm82.gnm1.ann1.Glyma02g39230",
+                                       "GmFAD2-1a": "glyma.Wm82.gnm1.ann1.Glyma10g42470"})
+    out = M._gene_symbol({"symbol": "GmFAD3", "taxon": "Glycine max"})
+    assert out.startswith("No gene named 'GmFAD3'")
+    assert "Longer symbols contain it, though (below)." in out
+    assert ("GmFAD3-1a — glyma.Wm82.gnm1.ann1.Glyma02g39230 (mine symbol record), "
+            "DOI 10.1/x") in out
+    assert "GmFAD2-1a" not in out
+
+
+def test_a_name_only_inside_a_part_gets_no_longer_symbols(mine, catalog):
+    mine["body"] = _by_query(compound={"GmXyz2": "glyma.Wm82.gnm4.ann1.Glyma.01G000100"})
+    assert "Longer symbols" not in M._gene_symbol({"symbol": "Xyz", "taxon": "Glycine max"})
+
+
+def test_a_one_letter_name_does_not_scan_the_mines(mine, catalog):
+    mine["body"] = _by_query()
+    M._gene_symbol({"symbol": "J", "taxon": "Glycine max"})
+    assert not [u for u in mine["urls"] if 'op="LIKE"' in _parse(u)[0]]
+
+
+def test_a_failed_longer_symbol_query_is_not_read_as_none(mine, catalog):
+    mine["body"] = _by_query(fail_compound_in={"legumemine", "glycinemine"})
+    out = M._gene_symbol({"symbol": "Abc1", "taxon": "Glycine max"})
+    assert "not a confirmed absence" in out and "longer symbols containing" in out
+
+
+def test_each_gene_found_shows_its_description(mine, catalog):
+    mine["body"] = _by_query(symbols={"Abc1"}, descriptions={
+        "glyma.Wm82.gnm4.ann1.Glyma.01G000100": "receptor-like kinase 1; IPR001611 (LRR)"})
+    head = M._gene_symbol({"symbol": "Abc1", "taxon": "Glycine max"}).split("\n--- ")[0]
+    assert "    description: receptor-like kinase 1 (automated, from a homolog)" in head
+
+
+# --- linkage groups placed by their QTLs' markers (L11) --------------------------------
+def _qtl_body(qtls, positions, fail_markers=False):
+    """QTL rows [(name, group, lod, map:group, 'm1|m2')] and marker positions
+    {marker: [chromosome ID, ...]}, served per query."""
+    def body(url):
+        xml, _ = _parse(url)
+        if 'path="GeneticMarker.name" op="ONE OF"' in xml:
+            if fail_markers:
+                return {"wasSuccessful": False, "results": [], "error": "boom"}
+            asked = set(re.findall(r"<value>([^<]+)</value>", xml))
+            rows = [[m, c] for m, chroms in positions.items() if m in asked for c in chroms]
+            return {"wasSuccessful": True, "columnHeaders": ["GeneticMarker > Name"] * 2,
+                    "results": rows}
+        rows = [["Pod dehiscence", name, group, lod, None, "study", full, markers]
+                for name, group, lod, full, markers in qtls]
+        return {"wasSuccessful": True, "columnHeaders": ["QTL > Trait"] * 8, "results": rows}
+    return body
+
+
+_POD = [("Pod dehiscence 3-4", "J", 65.4, "GmComposite2003:J", "Satt183|Satt215"),
+        ("Pod dehiscence 4-2", "J", 50.1, "GmComposite2003:J", "Sat_350"),
+        ("Pod dehiscence 3-7", "L", 12.7, "GmComposite2003:L", "Satt238|Satt523"),
+        ("Pod dehiscence 1-1", "E", None, "GmComposite1999:E", "BLT049_5")]
+
+
+def test_qtl_linkage_groups_are_placed_by_their_markers(mine):
+    mine["body"] = _qtl_body(_POD, {
+        "Satt183": ["glyma.Wm82.gnm4.Gm16", "glyma.Wm82.gnm5.Chr16"],
+        "Satt215": ["glyma.Wm82.gnm4.Gm16"],
+        "Satt238": ["glyma.Wm82.gnm4.Gm19"], "Satt523": ["glyma.Wm82.gnm4.Gm10"]})
+    out = M._trait_qtls({"trait": "pod dehiscence", "taxon": "Glycine max"})
+    assert "Satt183|Satt215" in out                      # markers are shown in the table
+    assert "GmComposite2003:J → Gm16 (2 of 3 marker(s) placed)" in out
+    assert "GmComposite2003:L → split: " in out and "Gm19 (1)" in out and "Gm10 (1)" in out
+    assert "GmComposite1999:E → not placed (none of its 1 marker(s) has a position)" in out
+    assert "derived" in out
+    # one batched position query, in the species' own mine
+    queries = [_parse(u)[0] for u in mine["urls"] if "/query/results" in u]
+    assert sum('path="GeneticMarker.name" op="ONE OF"' in x for x in queries) == 1
+
+
+def test_qtl_placement_says_when_marker_positions_could_not_be_read(mine):
+    mine["body"] = _qtl_body(_POD, {}, fail_markers=True)
+    out = M._trait_qtls({"trait": "pod dehiscence", "taxon": "Glycine max"})
+    assert "Linkage groups NOT placed on chromosomes: the marker positions could not be read" in out
+    assert "→ not placed" not in out                     # never read a failure as 'none'
+
+
+def test_marker_positions_are_queried_in_batches(mine, monkeypatch):
+    monkeypatch.setattr(M, "MARKER_BATCH", 2)
+    mine["body"] = _qtl_body(_POD, {"Satt183": ["glyma.Wm82.gnm4.Gm16"]})
+    M._trait_qtls({"trait": "pod dehiscence", "taxon": "Glycine max"})
+    queries = [_parse(u)[0] for u in mine["urls"] if "/query/results" in u]
+    assert sum('path="GeneticMarker.name" op="ONE OF"' in x for x in queries) == 3   # 6 markers
+
+
+def test_marker_batches_are_capped_by_encoded_length_as_well_as_count():
+    names = [f"BARC-{i:06d}-{i:05d}" for i in range(1000)]
+    batches = list(M._name_batches(names))
+    assert [n for b in batches for n in b] == names          # every name, once, in order
+    for b in batches:
+        assert len(b) <= M.MARKER_BATCH
+        encoded = sum(len(urllib.parse.quote(f"<value>{n}</value>", safe="")) for n in b)
+        assert encoded <= M.MARKER_BATCH_CHARS
+    assert len(batches) > len(names) // M.MARKER_BATCH       # length, not count, decided
+    assert list(M._name_batches(["x" * 9000, "a"])) == [["x" * 9000], ["a"]]
+    assert list(M._name_batches([])) == []
+
+
+def test_chromosome_numbers_are_read_from_the_id():
+    assert M._chromosome_number("glyma.Wm82.gnm4.Gm16") == (16, "Gm16")
+    assert M._chromosome_number("glyma.Wm82.gnm5.Chr06") == (6, "Chr06")
+    assert M._chromosome_number("phavu.G19833.gnm2.Chr02") == (2, "Chr02")
+    assert M._chromosome_number("medtr.A17.gnm5.MtrunA17Chr1") == (1, "MtrunA17Chr1")
+    assert M._chromosome_number("arahy.Tifrunner.gnm2.Arahy.01") == (1, "01")
+    for scaffold in ("glyma.Wm82.gnm4.scaffold_21", "glyma.Wm82.gnm2.Gm_scaffold_200",
+                     "phavu.G19833.gnm2.scaffold_100", "medtr.A17.gnm5.MtrunA17Chr0c01"):
+        assert M._chromosome_number(scaffold) is None, scaffold
+
+
+def test_one_symbol_on_several_annotations_is_one_line(mine, catalog):
+    _add_curated("GmFAD3-1a", "glyma.Wm82.gnm4.ann1.Glyma.02G227200")
+    mine["body"] = _by_query(compound={"GmFAD3-1a": "glyma.Wm82.gnm1.ann1.Glyma02g39230"})
+    out = M._gene_symbol({"symbol": "GmFAD3", "taxon": "Glycine max"})
+    assert out.count("GmFAD3-1a — ") == 1
+    assert ("GmFAD3-1a — glyma.Wm82.gnm4.ann1.Glyma.02G227200 (curated); "
+            "glyma.Wm82.gnm1.ann1.Glyma02g39230 (mine symbol record)") in out
+
+
+def test_a_longer_symbol_keeps_the_mines_spelling_over_the_catalogs_lowercase(mine, catalog):
+    # the curated synopsis doesn't write the symbol out, so the catalog offers only its
+    # lowercased key; the mine row spells it properly
+    _add_curated("GmFAD3-1a", "glyma.Wm82.gnm4.ann1.Glyma.02G227200",
+                 synopsis="Lowers linolenic acid.")
+    mine["body"] = _by_query(compound={"GmFAD3-1a": "glyma.Wm82.gnm1.ann1.Glyma02g39230"})
+    out = M._gene_symbol({"symbol": "GmFAD3", "taxon": "Glycine max"})
+    assert "  GmFAD3-1a — " in out
+    assert "gmfad3-1a" not in out

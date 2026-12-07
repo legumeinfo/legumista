@@ -734,6 +734,71 @@ _DESCRIPTION_SOURCE = ("the gene row's Note in gene_models_main.gff3: an automat
 _DESCRIPTION_WIDTH = 100
 
 
+# Genes listed either side of one gene: tandem arrays, clusters and copy-number repeats
+# show up as neighbours, and the region call that lists more is given with them.
+NEIGHBOURS = int(os.environ.get("LEGUMISTA_LIS_NEIGHBOURS", "10"))
+
+
+def _bed_genes(bed, contig):
+    """[(gene ID, coding start, coding end, strand)] on `contig`, one per gene (its
+    models merged), ordered by start, from gene_models_main.bed."""
+    genes = {}
+    for line in bed.splitlines():
+        fields = line.split("\t")
+        if len(fields) < 6 or fields[0] != contig:
+            continue
+        gene = (fields[6] if len(fields) > 6 and fields[6] else fields[3].rsplit(".", 1)[0])
+        lo, hi = int(fields[1]) + 1, int(fields[2])
+        old = genes.get(gene)
+        genes[gene] = ((min(lo, old[0]), max(hi, old[1]), fields[5]) if old
+                       else (lo, hi, fields[5]))
+    return sorted(((g, lo, hi, strand) for g, (lo, hi, strand) in genes.items()),
+                  key=lambda x: (x[1], x[0]))
+
+
+def _neighbour_lines(record, gff, bed, contig, gene_id):
+    """The NEIGHBOURS nearest genes either side of `gene_id`, each with its locus and
+    description, and the region call that lists the whole stretch. [] when the gene is
+    not in the BED or has no neighbours."""
+    if NEIGHBOURS <= 0:
+        return []
+    ordered = _bed_genes(bed, contig)
+    at = next((i for i, g in enumerate(ordered) if g[0] == gene_id), None)
+    if at is None:
+        return []
+    before = ordered[max(0, at - NEIGHBOURS):at]
+    after = ordered[at + 1:at + 1 + NEIGHBOURS]
+    if not before and not after:
+        return []
+    notes, err = {}, ""
+    if gff:
+        results, err = _read_gff(record, gff, [(contig, lo, hi) for _g, lo, hi, _s in
+                                               before + after])
+        for (gene, _lo, _hi, _s), rows in zip(before + after, results):
+            if isinstance(rows, str):
+                continue
+            span, _m, note = _parse_gene(rows, gene)
+            notes[gene] = (span, note)
+    else:
+        err = "no indexed gene_models_main.gff3 is published"
+    lines = [f"  neighbours: the {len(before)} gene(s) before and {len(after)} after it on "
+             f"{contig}, by coding start (locus | description):"]
+    for offset, (gene, lo, hi, strand) in [(i - len(before), g) for i, g in enumerate(before)] + \
+            [(i + 1, g) for i, g in enumerate(after)]:
+        span, note = notes.get(gene, (None, ""))
+        locus = (f"{contig}:{span[0]:,}-{span[1]:,} ({span[2]})" if span
+                 else f"{contig}:{lo:,}-{hi:,} ({strand}) [coding extent]")
+        desc = (_short_description(note) or "(the gene row has no Note)") if span else \
+            "description NOT CHECKED"
+        lines.append(f"    {offset:+d} {gene} | {locus} | {desc}")
+    if err:
+        lines.append(f"    descriptions NOT CHECKED — {err}.")
+    first = (before or after)[0][1]
+    last = (after or before)[-1][2]
+    lines.append(f"    the whole stretch, by coding extent: lis_gene(genes={{'region': '{contig}:{first}-{last}'}})")
+    return lines
+
+
 def _short_description(note):
     """A Note's first clause (the product name), without its InterPro and GO lists."""
     head = note.split("; ")[0].strip()
@@ -926,6 +991,7 @@ def _gene(args) -> str:
     if gff:
         lines.append(f"  models: tabix_query(path='{_file_url(record, gff)}', "
                      f"region='{contig}:{region_lo}-{region_hi}')")
+    lines += _neighbour_lines(record, gff, bed, contig, gene_id)
     if record.get("publication_doi"):
         lines.append(f"  publication_doi: {record['publication_doi']}"
                      "   -> openalex_by_doi")

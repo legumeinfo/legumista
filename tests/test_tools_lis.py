@@ -195,8 +195,19 @@ def catalog(tmp_path, monkeypatch):
         ((2875521, 2879322, "-"), [(f"{gene_id}.1", 2875521, 2879322)],
          "Leucine-rich receptor-like protein kinase family protein", "")
         if gene_id.endswith("Glyma.12G040000") else (None, [], "", "")))
+    # Neighbours' descriptions are one more indexed GFF3 read; here it answers for the
+    # fixture's second gene and nothing else, without starting a worker.
+    monkeypatch.setattr(L, "_read_gff", lambda record, gff, regions: ([
+        [_gff_gene_row(contig, lo, hi, "glyma.Wm82.gnm4.ann1.Glyma.12G0400001",
+                       "Peroxidase superfamily protein; IPR000823")]
+        if lo == 5001 else [] for contig, lo, hi in regions], ""))
     yield fetched
     C.reset()
+
+
+def _gff_gene_row(contig, lo, hi, gene_id, note):
+    return "\t".join([contig, "phytozome", "gene", str(lo), str(hi), ".", "+", ".",
+                      f"ID={gene_id};Name={gene_id.rsplit('.', 2)[-2]};Note={note}"])
 
 
 def _find(**kw):
@@ -469,8 +480,11 @@ def test_gene_matching_is_exact_not_substring(catalog):
     """Glyma.12G040000 is a prefix of Glyma.12G0400001; a substring match would
     return both and silently report the wrong locus."""
     out = L._gene({"gene": "Glyma.12G040000", "collection": ANN})
-    assert "1 model(s)" in out
-    assert "5,001-6,000" not in out
+    own = out.split("  neighbours:")[0]
+    assert "1 model(s)" in own
+    assert "5,001-6,000" not in own
+    # the other gene is listed only as a neighbour, under its own ID
+    assert "Glyma.12G0400001 | glyma.Wm82.gnm4.Gm12:5,001-6,000" in out
 
 
 def test_gene_accepts_prefixed_and_mrna_forms(catalog):
@@ -921,3 +935,60 @@ def test_a_miss_on_a_function_name_points_to_the_description_search(catalog):
     assert "mine_gene_search" in out
     assert "looks like a function" not in L._gene({"gene": "Glyma.12G0400001",
                                                   "collection": ANN})
+
+
+# --- neighbours of one gene (L9) ------------------------------------------------------
+def _row_bed(n, contig="glyma.Wm82.gnm4.Gm18"):
+    """n genes, 10 kb apart, IDs Glyma.18G0000{i}; gene 3 has two models."""
+    rows = []
+    for i in range(n):
+        gene = f"glyma.Wm82.gnm4.ann1.Glyma.18G0000{i:02d}"
+        rows.append(f"{contig}\t{i * 10000}\t{i * 10000 + 2000}\t{gene}.1\t0\t+\t{gene}")
+        if i == 3:
+            rows.append(f"{contig}\t{i * 10000 - 500}\t{i * 10000 + 2500}\t{gene}.2\t0\t+\t{gene}")
+    rows.append("glyma.Wm82.gnm4.Gm01\t0\t100\tglyma.Wm82.gnm4.ann1.Glyma.01G000100.1\t0\t+\t"
+                "glyma.Wm82.gnm4.ann1.Glyma.01G000100")
+    return "\n".join(rows)
+
+
+def test_bed_genes_merge_models_and_keep_one_contig():
+    genes = L._bed_genes(_row_bed(5), "glyma.Wm82.gnm4.Gm18")
+    assert [g[0][-2:] for g in genes] == ["00", "01", "02", "03", "04"]
+    assert genes[3][1:3] == (29501, 32500)          # both models of gene 3, 1-based
+
+
+def test_neighbours_list_each_side_with_descriptions_and_the_region_call(monkeypatch):
+    monkeypatch.setattr(L, "NEIGHBOURS", 2)
+    monkeypatch.setattr(L, "_read_gff", lambda record, gff, regions: ([
+        [_gff_gene_row(c, lo, hi, f"glyma.Wm82.gnm4.ann1.Glyma.18G0000{(lo - 1) // 10000:02d}",
+                       f"protein {(lo - 1) // 10000}; IPR0")] for c, lo, hi in regions], ""))
+    lines = L._neighbour_lines({}, "x.gff3.gz", _row_bed(8), "glyma.Wm82.gnm4.Gm18",
+                               "glyma.Wm82.gnm4.ann1.Glyma.18G000005")
+    text = "\n".join(lines)
+    assert "the 2 gene(s) before and 2 after it" in lines[0]
+    assert "-2 glyma.Wm82.gnm4.ann1.Glyma.18G000003 | glyma.Wm82.gnm4.Gm18:29,501-32,500" in text
+    assert "+2 glyma.Wm82.gnm4.ann1.Glyma.18G000007" in text and "protein 7" in text
+    assert "Glyma.18G000002" not in text and "Glyma.18G000008" not in text
+    assert "lis_gene(genes={'region': 'glyma.Wm82.gnm4.Gm18:29501-72000'})" in text
+
+
+def test_neighbours_stop_at_the_contig_end_and_say_when_descriptions_were_not_read(monkeypatch):
+    monkeypatch.setattr(L, "NEIGHBOURS", 3)
+    monkeypatch.setattr(L, "_read_gff", lambda record, gff, regions: ([], "worker failed"))
+    lines = L._neighbour_lines({}, "x.gff3.gz", _row_bed(3), "glyma.Wm82.gnm4.Gm18",
+                               "glyma.Wm82.gnm4.ann1.Glyma.18G000000")
+    text = "\n".join(lines)
+    assert "the 0 gene(s) before and 2 after it" in lines[0]
+    assert "[coding extent] | description NOT CHECKED" in text
+    assert "descriptions NOT CHECKED — worker failed." in text
+
+
+def test_no_neighbours_for_a_gene_alone_on_its_contig():
+    assert L._neighbour_lines({}, None, _row_bed(2), "glyma.Wm82.gnm4.Gm01",
+                              "glyma.Wm82.gnm4.ann1.Glyma.01G000100") == []
+
+
+def test_one_gene_reply_lists_its_neighbours(catalog):
+    out = L._gene({"gene": "Glyma.12G040000", "collection": ANN})
+    assert "neighbours: the 1 gene(s) before and 0 after it on glyma.Wm82.gnm4.Gm12" in out
+    assert "Peroxidase superfamily protein" in out

@@ -132,7 +132,8 @@ do not retrieve: they hand back URLs, sequence names and region strings for `fas
   matches), a curated symbol (species-prefixed, as LIS curates them) or a superseded ID
   (an older name) from the collection's synonym file; the reply says which route
   resolved it, and a miss lists every route and whether it ran. An ID from another
-  assembly is not a synonym.
+  assembly is not a synonym. It lists the nearest genes either side, with descriptions:
+  clusters and tandem repeats show there.
 - `{genes}` lists a selection (see Gene selections).
 
 ### lis_survey
@@ -272,7 +273,8 @@ ones its web pages show. Name the mine with any count you report.
   behind it, and places each on its strain's other annotations (same name or synonym
   file), since a synonym may sit on one assembly only. A synonym is not a curated
   assignment; a gene reached by a synonym alone is shown with any symbol it carries
-  under another name, so the two can be weighed.
+  under another name, so the two can be weighed. Longer symbols holding the name as a
+  part (`GmPHT1-4` for `GmPHT1`) are listed apart.
   Other tools that miss on a gene name say this tool resolves names.
 - `mine_gene_proteins`, `mine_gene_families`, `mine_gene_ontology`:
   per-gene records.
@@ -285,7 +287,8 @@ ones its web pages show. Name the mine with any count you report.
 - `mine_trait_qtls`, `mine_trait_gwas`, `mine_marker_position`: need `taxon`, because this
   data exists only in genus mines. A species with no mine is reported as such; its data,
   if any, is in the Data Store (`lis_find`). A trait that matches nothing lists the
-  mine's trait names that share a word with it, and the most common ones.
+  mine's trait names that share a word with it, and the most common ones. QTL replies
+  place each linkage group on chromosomes by its markers.
 
 ## Indexed files
 
