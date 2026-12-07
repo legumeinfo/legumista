@@ -214,14 +214,17 @@ GFF3 `Note`. A length far below the rest of a family usually marks a partial mod
 
 Every `mine_*` tool queries LegumeMine and, when the question is about one genus with a
 mine of its own, that mine too: the genus of `taxon`, or of the gene ID. `taxon` also
-keeps only that species' or genus's rows, in every mine. `mine` queries one mine alone.
-The breeding tools query only genus mines, the only place their data exists.
+keeps only that species' or genus's rows, in every mine. Give `taxon` whenever the
+question is about one species or genus: without it only LegumeMine answers, and most
+locus names and synonyms live in the genus mines. The breeding tools query only genus
+mines, the only place their data exists.
 
 Each mine's whole result is fetched and the two are merged:
-- **`sources —`** gives each mine's total and the overlap: rows in both, and in each mine
-  only. Rows match across the mines' different ID spellings.
-- **The `in` column** says which mine holds each row: `both`, or one mine.
-- **`by annotation`** counts each annotation's rows per mine, over the whole result.
+- **`sources —`** says the mines agree when they return the same rows. Otherwise it
+  gives each mine's total and the overlap, and the `in` column says which mine holds
+  each row. Rows match across the mines' different ID spellings.
+- **`by annotation`** counts each annotation's rows (per mine, when they differ), over
+  the whole result.
 - **`offset`** pages the merged list; `max_results` sets the page size.
 - **`PARTIAL RESULTS`** means a mine failed: its rows are unverified, not absent.
   **`INCOMPLETE`** means some rows could not be fetched, or the fetch limit was reached.
@@ -268,7 +271,8 @@ ones its web pages show. Name the mine with any count you report.
   `taxon` the name with its symbol prefix. The reply opens with each gene and the routes
   behind it, and places each on its strain's other annotations (same name or synonym
   file), since a synonym may sit on one assembly only. A synonym is not a curated
-  assignment.
+  assignment; a gene reached by a synonym alone is shown with any symbol it carries
+  under another name, so the two can be weighed.
   Other tools that miss on a gene name say this tool resolves names.
 - `mine_gene_proteins`, `mine_gene_families`, `mine_gene_ontology`:
   per-gene records.

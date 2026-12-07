@@ -39,7 +39,7 @@ Mine selection (`_plan`): every query goes to `MINE` (env `LEGUMISTA_LIS_MINE`, 
 the subject genus's own mine too, when one exists and has it. Neither mine holds
 everything the other does, and agents told so still queried legumemine alone, so the
 tools ask both and merge them (`_merge`), marking each row with the mine(s) holding it.
-'taxon' names the subject and filters by it; 'mine' queries one mine alone.
+'taxon' names the subject and filters by it; there is no way to ask one mine alone.
 """
 import asyncio
 import os
@@ -49,7 +49,7 @@ import urllib.parse
 from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
-from xml.sax.saxutils import quoteattr
+from xml.sax.saxutils import escape, quoteattr
 
 from . import tools_catalog
 from .results import count_phrase
@@ -77,6 +77,11 @@ def _pathquery(view, constraints, sort=None) -> str:
         parts.append(f" sortOrder={quoteattr(sort)}")
     parts.append(">")
     for path, op, value in constraints:
+        if isinstance(value, (list, tuple)):      # ONE OF / NONE OF: one <value> each
+            parts.append(f'<constraint path={quoteattr(path)} op={quoteattr(op)}>'
+                         + "".join(f"<value>{escape(str(v))}</value>" for v in value)
+                         + "</constraint>")
+            continue
         parts.append(f'<constraint path={quoteattr(path)} op={quoteattr(op)} '
                      f'value={quoteattr(str(value))}/>')
     parts.append("</query>")
@@ -351,15 +356,11 @@ def _no_mine(taxon: str, mine: str) -> str:
 
 
 def _resolve_mine(args, require_taxon=False):
-    """Pick the mine: explicit `mine` wins, else route from `taxon`/`genus`.
+    """Pick the mine from `taxon`/`genus`.
 
     `require_taxon` is set by the breeding tools because QTL/GWAS/marker/map classes exist
     ONLY in the per-species mines — legumemine has no such classes, so defaulting there
     would raise a model error rather than return an honest empty result."""
-    explicit = (args.get("mine") or "").strip()
-    if explicit:
-        # An explicit mine is the caller's own assertion; we route, we do not veto.
-        return explicit, None
     taxon = (args.get("taxon") or args.get("genus") or "").strip()
     if taxon:
         match = tools_catalog.resolve_taxon(taxon)
@@ -563,11 +564,11 @@ def _plan(args, root, require_taxon=False, genus_hint=""):
     """Which mines answer, and the taxon filter. Returns (mines, filter_constraints,
     scope_label, error).
 
-    An explicit 'mine' is queried alone. Otherwise legumemine answers whenever its data
-    model has the root class, and so does the subject genus's own mine: the genus of
-    'taxon', else of the gene ID (or `genus_hint`). 'taxon' also filters rows to that
+    legumemine answers whenever its data model has the root class, and so does the subject
+    genus's own mine: the genus of 'taxon', else of the gene ID (or `genus_hint`). There is
+    no way to ask one mine alone: narrowing to legumemine dropped the genus mine that holds
+    the synonyms and symbols, and an agent read the miss as complete. 'taxon' also filters rows to that
     species or genus, in every mine."""
-    explicit = (args.get("mine") or "").strip()
     genus, species, label, err, unresolved = _taxon_scope(
         args.get("taxon") or args.get("genus") or "")
     if err:
@@ -578,8 +579,6 @@ def _plan(args, root, require_taxon=False, genus_hint=""):
         cons.append((f"{path}.genus", "=", genus))
         if species:
             cons.append((f"{path}.species", "=", species))
-    if explicit:
-        return [explicit], cons, label, None
     if require_taxon and not genus:
         return [], [], "", ("error: missing 'taxon' — QTL/GWAS/marker data lives only in the "
                             "per-species mines (legumemine has none of it), so name the "
@@ -738,9 +737,10 @@ def _merge(fetched, tokens, view, sort, key_cols=None):
     return items
 
 
-def _breakdown(items, mines) -> list:
+def _breakdown(items, mines, agree=False) -> list:
     """Rows per annotation, per mine, for a result keyed by fully qualified IDs: the
-    complete picture a page of rows cannot give."""
+    complete picture a page of rows cannot give. When the mines `agree` on every row, one
+    count per annotation says the same thing."""
     if not items:
         return []
     width = len(items[0][0])
@@ -756,13 +756,16 @@ def _breakdown(items, mines) -> list:
         for mine in held:
             counts.setdefault(stem, {}).setdefault(mine, 0)
             counts[stem][mine] += 1
-    if len(counts) < 2 and len(mines) < 2:
+    if len(counts) < 2 and (len(mines) < 2 or agree):
         return []
     stems = sorted(counts, key=lambda s: (-sum(counts[s].values()), s))
     lines = [f"by annotation ({count_phrase(min(len(stems), 30), len(stems), 'annotation(s)')}):"]
     for stem in stems[:30]:
-        lines.append(f"  {stem}: " + ", ".join(f"{m} {counts[stem].get(m, 0):,}"
-                                               for m in mines))
+        if agree:
+            lines.append(f"  {stem}: {max(counts[stem].values()):,}")
+        else:
+            lines.append(f"  {stem}: " + ", ".join(f"{m} {counts[stem].get(m, 0):,}"
+                                                   for m in mines))
     return lines
 
 
@@ -908,7 +911,14 @@ def _reply(args, title, subject, fetched, items, assembly_col=None, footer=None,
                         "ID.")
         if f.incomplete:
             head.append(f"INCOMPLETE — {f.mine}: {f.incomplete}.")
-    if multi or failed:
+    # Mines that agree on every row are said to agree, in one line, with no per-row 'in'
+    # column; the detail is kept for results where they differ, which is the signal.
+    agree = (len(ok) > 1 and bool(items)
+             and all(len(held) == len(ok) for _r, held in items)
+             and all(f.total in (None, len(f.rows)) for f in ok))
+    if agree:
+        head.append(f"sources — {_join_mines(labels)} agree on all {len(items):,} row(s).")
+    elif multi or failed:
         per = [f"{f.mine} {count_phrase(len(f.rows), f.total, 'row(s)')}" for f in ok]
         line = "sources — " + "; ".join(per)
         if len(ok) > 1:
@@ -935,7 +945,7 @@ def _reply(args, title, subject, fetched, items, assembly_col=None, footer=None,
                 f"offset={offset}; the merged result has {len(items):,} row(s).")
     cols = list(next((f.cols for f in ok if f.cols), []))
     rows = [list(row) for row, _held in items]
-    if len(ok) > 1:
+    if len(ok) > 1 and not agree:
         cols.append("in")
         page = [list(row) + ["both" if len(held) == len(ok) else ", ".join(sorted(held))]
                 for row, held in items[offset:offset + size]]
@@ -949,7 +959,8 @@ def _reply(args, title, subject, fetched, items, assembly_col=None, footer=None,
         out = out.replace(f"[mine: {mine_label}]", f"[mines: {mine_label}]", 1)
     first, _sep, rest = out.partition("\n")
     out = "\n".join([first] + head + [rest])
-    extras = _breakdown(items, labels) if (multi or len(items) > len(page)) else []
+    extras = (_breakdown(items, labels, agree=agree)
+              if (multi or len(items) > len(page)) else [])
     if footer:
         text = footer(rows)
         if text:
@@ -1172,7 +1183,7 @@ def _gene_key(gene_id):
     return m.group("name"), m.group("stem")
 
 
-OTHER_ANNOTATIONS_GENES = 5     # candidate genes placed on their strain's other annotations
+OTHER_ANNOTATIONS_GENES = 10    # candidate genes placed on their strain's other annotations
 
 
 def _same_strain_annotations(gene_id):
@@ -1221,16 +1232,153 @@ def _other_annotations(gene_id, skip_stems=()):
     return found, notes
 
 
-def _evidence_summary(symbol, label, routes):
-    """The first lines of a reply: each gene any route found, what found it, on which
-    assembly, and how many routes it came from. Routes that disagree show as separate
-    genes; a gene no symbol record names is marked as such."""
-    genes = OrderedDict()
+_CATALOG_SYMBOLS = {"ctl": None, "index": {}}
+
+
+def _symbol_spelling(key, record):
+    """The catalog stores a symbol lowercased ('gmshmt08'). Its own synopsis usually writes
+    the symbol out, so take the record's spelling from there; else the stored key."""
+    m = re.search(r"(?<![\w])" + re.escape(key) + r"(?![\w])",
+                  str((record or {}).get("synopsis") or ""), re.IGNORECASE)
+    return m.group(0) if m else key
+
+
+def _catalog_symbols_by_gene():
+    """{fully qualified gene ID, lowercased: [(symbol, record)]}: the curated catalog's
+    symbol map read from gene to symbol, built once per loaded catalog. None when no
+    catalog is loaded, so a caller never reads 'not checked' as 'none'."""
+    ctl = tools_catalog.controller()
+    if ctl is None:
+        return None
+    if _CATALOG_SYMBOLS["ctl"] is not ctl:
+        index = {}
+        for symbols in (ctl.document.get("gene_symbols") or {}).values():
+            for key, record in (symbols or {}).items():
+                gene = str((record or {}).get("gene") or "")
+                if gene:
+                    index.setdefault(gene.lower(), []).append(
+                        (_symbol_spelling(key, record), record))
+        _CATALOG_SYMBOLS.update(ctl=ctl, index=index)
+    return _CATALOG_SYMBOLS["index"]
+
+
+def _symbols_on_genes(args, gene_ids, genus_hint=""):
+    """Every mine symbol record on any of `gene_ids` (fully qualified), in one query per
+    mine. Each ID is also sent as another mine may spell it (_other_spellings).
+    -> ({gene ID as given, lowercased: {symbol}}, failure text or "")."""
+    spelled = {}                    # each form sent, as written -> the gene it spells
+    for gene in gene_ids:
+        for form in [gene] + _other_spellings(gene):
+            spelled.setdefault(form, gene.lower())
+    back = {form.lower(): gene for form, gene in spelled.items()}
+    rows = []
+    scoped = {k: v for k, v in args.items() if k in ("taxon", "genus")}
+    text = _execute(
+        {**scoped, "symbol": f"{len(gene_ids)} gene ID(s)"}, "Symbol records on the genes found",
+        ["GeneFunction.symbol", "GeneFunction.gene.primaryIdentifier"],
+        [("GeneFunction.gene.primaryIdentifier", "ONE OF", sorted(spelled))],
+        assembly_col=None, subject_key="symbol", genus_hint=genus_hint,
+        on_empty=_empty_hook({}, "Symbol records"), sink=rows)
+    found = {}
+    for row in rows:
+        if len(row) >= 2 and row[0] and row[1]:
+            gene = back.get(str(row[1]).lower(), str(row[1]).lower())
+            found.setdefault(gene, set()).add(str(row[0]))
+    return found, (text if _unsettled(text) else "")
+
+
+def _has_symbol(evidence):
+    return any(e.startswith(("curated", "mine symbol")) for e in evidence)
+
+
+def _other_symbols(args, symbol, names, ids, placed):
+    """For genes no symbol record for `symbol` reaches: the symbols each carries under
+    other names, from the curated catalog and the mines' symbol records, looked up on the
+    gene's own IDs and its IDs on the strain's other annotations. A locus name kept only as
+    a synonym is often the same gene a curated record names by its molecular name; this
+    shows that record beside the synonym. -> {name: the sentence for its line}."""
+    asked = {symbol.lower()}
+    checked = {}
+    for name in names:
+        found = placed.get(name, ([], []))[0]
+        checked[name] = list(ids.get(name) or []) + [
+            hit for _ann, hit, _route in found
+            if _QUALIFIED.match(hit or "") and hit not in (ids.get(name) or [])]
+    every = sorted({g for gene_ids in checked.values() for g in gene_ids})
+    catalog = _catalog_symbols_by_gene()
+    genera = {_gene_genus(g) for g in every} - {""}
+    mined, failure = _symbols_on_genes(args, every, genera.pop() if len(genera) == 1 else "") \
+        if every else ({}, "")
+    out = {}
+    for name in names:
+        gene_ids = checked[name]
+        if not gene_ids:
+            out[name] = (f"No symbol record for {symbol!r} names this gene; with no full gene "
+                         "ID, its symbols under other names were not checked")
+            continue
+        symbols = OrderedDict()      # symbol lowercased -> [spelling, curated DOIs, IDs]
+        for gene in gene_ids:
+            for spelling, record in (catalog or {}).get(gene.lower(), []):
+                entry = symbols.setdefault(spelling.lower(), [spelling, [], []])
+                entry[0] = spelling
+                if record.get("doi") and record["doi"] not in entry[1]:
+                    entry[1].append(record["doi"])
+                if gene not in entry[2]:
+                    entry[2].append(gene)
+            for spelling in sorted(mined.get(gene.lower(), ())):
+                entry = symbols.setdefault(spelling.lower(), [spelling, [], []])
+                if entry[0] == entry[0].lower():      # the catalog's lowercased key
+                    entry[0] = spelling
+                if gene not in entry[2]:
+                    entry[2].append(gene)
+        for key in list(symbols):
+            if key in asked:
+                del symbols[key]
+        gaps = []
+        if catalog is None:
+            gaps.append("the curated catalog is not loaded")
+        if failure:
+            gaps.append("not every mine answered for its symbol records")
+        if name not in placed:
+            gaps.append("its other annotations were not checked")
+        elif placed[name][1]:
+            gaps.append("not every other annotation could be checked")
+        gap = f" (not every check completed: {'; '.join(gaps)})" if gaps else ""
+        if symbols:
+            shown = []
+            for spelling, dois, genes in symbols.values():
+                how = (f"curated, DOI {', '.join(dois)}" if dois else "symbol record")
+                shown.append(f"{spelling} ({how}) on {', '.join(sorted(genes))}")
+            out[name] = (f"No symbol record for {symbol!r} names this gene, but it has symbols "
+                         f"under other names: {'; '.join(shown)}{gap}")
+        elif gaps:
+            out[name] = (f"No symbol record for {symbol!r} names this gene; whether it has "
+                         f"symbols under other names is unsettled{gap}")
+        else:
+            own = len(ids.get(name) or [])
+            more = len(gene_ids) - own
+            where = (f"its {own} ID(s) here and {more} on its strain's other annotations"
+                     if more else f"its {own} ID(s) here; lis_gene places it on none of its "
+                     "strain's other annotations")
+            out[name] = (f"No symbol record names this gene, under {symbol!r} or any other "
+                         f"name (checked on {where})")
+    return out
+
+
+def _evidence_summary(symbol, label, routes, args=None):
+    """The first lines of a reply: each gene any route found, its fully qualified IDs,
+    what found it, on which assembly, and how many routes it came from. Routes that
+    disagree show as separate genes. A gene no symbol record for the name reaches is
+    marked as such, with the symbols it carries under other names."""
+    args = args or {}
+    genes = OrderedDict()           # bare name -> {evidence: {annotation stems}}
+    ids = OrderedDict()             # bare name -> [fully qualified IDs, as first seen]
     for _title, _text, matches in routes:
         for gene_id, evidence in matches:
             name, stem = _gene_key(gene_id)
-            entry = genes.setdefault(name, OrderedDict())
-            entry.setdefault(evidence, set()).add(stem)
+            genes.setdefault(name, OrderedDict()).setdefault(evidence, set()).add(stem)
+            if stem and gene_id not in ids.setdefault(name, []):
+                ids[name].append(gene_id)
     found = [title for title, _t, matches in routes if matches]
     scope = f" in {label}" if label else ""
     lines = [f"{symbol!r}{scope}: {len(genes)} gene(s), found by {len(found)} of "
@@ -1238,35 +1386,40 @@ def _evidence_summary(symbol, label, routes):
 
     def rank(item):
         evidence = item[1]
-        return (-any(e.startswith(("curated", "mine symbol")) for e in evidence),
-                -len(evidence))
+        return (-_has_symbol(evidence), -len(evidence))
 
-    full_ids = {}
-    for _title, _text, matches in routes:
-        for gene_id, _evidence in matches:
-            full_ids.setdefault(_gene_key(gene_id)[0], gene_id)
-    translated = 0
-    for name, evidence in sorted(genes.items(), key=rank):
-        kinds = ("curated", "mine symbol", "identifier lookup")
+    ranked = sorted(genes.items(), key=rank)
+    # A match on one annotation says nothing about the others: place the leading genes on
+    # their strain's other annotations by lis_gene's own translation, so 'only on gnm2' is
+    # never read as 'not on gnm4'.
+    placed = {}
+    for name, evidence in ranked:
+        if len(placed) >= OTHER_ANNOTATIONS_GENES:
+            break
+        if ids.get(name):
+            stems = {x for stems in evidence.values() for x in stems if x}
+            placed[name] = _other_annotations(ids[name][0], skip_stems=stems)
+    unnamed = [name for name, evidence in ranked if not _has_symbol(evidence)]
+    others = _other_symbols(args, symbol, unnamed, ids, placed) if unnamed else {}
+
+    kinds = ("curated", "mine symbol", "identifier lookup")
+    for name, evidence in ranked:
         ordered = sorted(evidence.items(),
                          key=lambda kv: next((i for i, k in enumerate(kinds)
                                               if kv[0].startswith(k)), len(kinds)))
         parts = [f"{e} ({', '.join(sorted(x for x in stems if x)) or 'assembly not stated'})"
                  for e, stems in ordered]
-        line = f"  {name}: " + "; ".join(parts)
-        if not any(e.startswith(("curated", "mine symbol")) for e in evidence):
-            line += ". No curated or mine symbol record names this gene"
+        head = f"  {name}" + (f" — {', '.join(sorted(ids[name]))}" if ids.get(name) else "")
+        line = head + ": " + "; ".join(parts)
+        if name in others:
+            line += ". " + others[name]
         lines.append(line)
-        # A match on one annotation says nothing about the others; place the gene on its
-        # strain's other annotations, so 'only on gnm2' is never read as 'not on gnm4'.
-        if translated < OTHER_ANNOTATIONS_GENES and full_ids.get(name):
-            translated += 1
-            stems = {x for stems in evidence.values() for x in stems if x}
-            found, notes = _other_annotations(full_ids[name], skip_stems=stems)
-            if found:
+        if name in placed:
+            hits, notes = placed[name]
+            if hits:
                 lines.append("    the same gene on its strain's other annotations: " + "; ".join(
-                    f"{_gene_key(hit)[1] or ann} {_gene_key(hit)[0]} ({route})"
-                    for ann, hit, route in found))
+                    f"{hit if _QUALIFIED.match(hit or '') else f'{ann}: {hit}'} ({route})"
+                    for ann, hit, route in hits))
             if notes:
                 lines.append("    " + "; ".join(notes))
     lines.append("Routes: " + "; ".join(
@@ -1278,6 +1431,13 @@ def _evidence_summary(symbol, label, routes):
 _ROUTE_NOTES = {"identifier lookup": " (gene IDs, names and synonyms, as a mine's list "
                                      "upload matches them; a synonym is not a curated "
                                      "assignment)"}
+
+
+def _join_mines(mines):
+    mines = list(mines)
+    if not mines:
+        return "no mine"
+    return mines[0] if len(mines) == 1 else ", ".join(mines[:-1]) + " and " + mines[-1]
 
 
 def _gene_symbol(args) -> str:
@@ -1319,17 +1479,27 @@ def _gene_symbol(args) -> str:
         tried = ("; the species symbol prefix ('Ca' for Cicer arietinum) was not tried: "
                  "it needs a species taxon")
     tail = ("\n\nNot every check completed:\n" + "\n".join(failures)) if failures else ""
+    # Name the mines asked, as routing chose them, so no reply implies a mine it skipped.
+    asked = _join_mines(dict.fromkeys(m for root in ("GeneFunction", "Gene")
+                                      for m in _plan(args, root)[0]))
+    narrow = ""
+    if not (args.get("taxon") or args.get("genus") or "").strip():
+        narrow = (f" Without a taxon only {asked} answered: name the species as 'taxon' to "
+                  "add its genus's own mine, which holds most locus names and synonyms.")
     if any(matches for _t, _x, matches in routes):
-        summary = _evidence_summary(symbol, label, routes)
+        summary = _evidence_summary(symbol, label, routes, args)
+        summary += f"\nMines asked: {asked}.{narrow}"
         if failures:
             summary += " Some checks did not complete (see the end)."
         details = [f"--- {title}{_ROUTE_NOTES.get(title.split(' for ')[0], '')}:\n{text}"
                    for title, text, _m in routes]
         return _cap("\n\n".join([summary] + details) + tail)
     scope = f" in {label}" if label else ""
-    out = (f"No gene named {symbol!r}{scope}. Checked: curated LIS symbols; the mines' "
-           "symbol records (GeneFunction.symbol); the mines' identifier lookup (gene IDs, "
-           f"names, synonyms){tried}.")
+    sym = _join_mines(_plan(args, "GeneFunction")[0])
+    look = _join_mines(_plan(args, "Gene")[0])
+    out = (f"No gene named {symbol!r}{scope}. Checked: curated LIS symbols; symbol records "
+           f"(GeneFunction.symbol) in {sym}; the identifier lookup (gene IDs, names, "
+           f"synonyms) in {look}{tried}.{narrow}")
     if failures:
         out += " Not every check completed, so this is not a confirmed absence." + tail
     return _cap(out)
@@ -1380,8 +1550,7 @@ def _gene_family_members(args) -> str:
         if not gene:
             return ("error: provide 'gene' (a gene ID, bare or fully qualified) or 'family' "
                     "(a legume.fam3 or legfed_v1_0 id, as mine_gene_families prints it).")
-        explicit = (args.get("mine") or "").strip()
-        candidates = [explicit] if explicit else [MINE] + [
+        candidates = [MINE] + [
             m for m in [_genus_mine(_gene_genus(gene), "Gene")] if m and m != MINE]
         by_family, looked = {}, []
         for mine in candidates:
@@ -1663,16 +1832,12 @@ def _keyword_search(args) -> str:
     genus, species, label, err, unresolved = _taxon_scope(args.get("taxon") or "")
     if err:
         return err
-    explicit = (args.get("mine") or "").strip()
-    if explicit:
-        mines = [explicit]
-    else:
-        mines = [MINE]
-        other = _genus_mine(genus, "Gene") if genus else ""
-        if other:
-            mines.append(other)
-        elif unresolved:
-            return f"error: taxon: {unresolved}"
+    mines = [MINE]
+    other = _genus_mine(genus, "Gene") if genus else ""
+    if other:
+        mines.append(other)
+    elif unresolved:
+        return f"error: taxon: {unresolved}"
     category = (args.get("category") or "").strip()
     base = {"q": query}
     if category:
@@ -1906,15 +2071,13 @@ def _marker_position(args) -> str:
 # Every mine tool answers from every mine that covers its subject: legumemine, and the
 # subject genus's own mine where one exists and holds the data (see _plan). 'taxon' names
 # the species or genus asked about: it filters the rows and brings in its genus mine.
-# 'mine' queries one mine alone. Results are fetched whole, merged with each row's
-# source, and paged with 'offset'.
+# There is no 'mine' argument: routing follows the subject. Results are fetched whole,
+# merged with each row's source, and paged with 'offset'.
 _MINE_ARGS = {
     "taxon": {"type": "string",
               "description": "The species or genus asked about: Latin name, common name or "
                              "abbreviation ('Arachis hypogaea', 'peanut', 'arahy'). Keeps "
                              "only its rows, and adds its genus's own mine to legumemine."},
-    "mine": {"type": "string",
-             "description": "Query only this mine ('legumemine', 'arachismine', …)."},
 }
 _PAGE_ARGS = {
     "max_results": {"type": "integer",
@@ -1944,7 +2107,6 @@ _TAXON_ARG = {
               "description": "The species or genus asked about: Latin name, common name or "
                              "abbreviation ('Glycine max', 'soybean', 'glyma'). Its genus "
                              "mine answers; this data is in no other."},
-    "mine": {"type": "string", "description": "Query only this mine ('glycinemine')."},
     **_PAGE_ARGS,
 }
 

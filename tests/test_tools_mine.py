@@ -335,11 +335,12 @@ def test_default_mine_is_used_and_named(mine):
     assert f"/{M.MINE}/service" in mine["urls"][0]
 
 
-def test_mine_override(mine):
-    """The PathQueries are mine-agnostic, so switching to legumemine is one argument."""
-    out = M._gene_proteins({"gene": "G", "mine": "legumemine"})
-    assert "[mine: legumemine]" in out
-    assert "/legumemine/service" in mine["urls"][0]
+def test_no_mine_tool_takes_a_mine_argument():
+    """Narrowing to one mine dropped the genus mine that holds synonyms and symbols, and
+    agents read the miss as complete: routing follows the subject, always."""
+    for tool in M.mine_tools():
+        assert "mine" not in tool.parameters["properties"], tool.name
+        assert tool.parameters["additionalProperties"] is False, tool.name
 
 
 def test_missing_gene_is_rejected(mine):
@@ -392,9 +393,11 @@ def test_taxon_routes_to_the_species_mine():
     assert M._mine_for_taxon("Cicer") == "cicermine"
 
 
-def test_explicit_mine_beats_taxon():
-    mine, err = M._resolve_mine({"taxon": "Glycine max", "mine": "legumemine"})
-    assert (mine, err) == ("legumemine", None)
+def test_a_stray_mine_argument_does_not_narrow_the_routing(mine, catalog):
+    M._gene_proteins({"gene": "Glyma.12G040000", "taxon": "Glycine max",
+                      "mine": "legumemine"})
+    queried = {u.split("/service/")[0].rsplit("/", 1)[-1] for u in mine["urls"]}
+    assert queried == {"legumemine", "glycinemine"}
 
 
 def test_breeding_tools_require_a_taxon(mine):
@@ -439,13 +442,24 @@ def test_gene_symbol_requires_a_symbol(mine):
 
 
 # --- names no symbol record holds -----------------------------------------------------
-def _by_query(symbols=(), lookup=(), fail_lookup_in=()):
+def _by_query(symbols=(), lookup=(), fail_lookup_in=(), on_genes=None, fail_on_genes_in=(),
+              lookup_gene="glyma.Wm82.gnm2.ann1.Glyma.02G000200"):
     """A fake mine body per query: GeneFunction.symbol rows for the names in `symbols`,
-    LOOKUP rows for the names in `lookup` (a gnm2 copy only, as a synonym often is), and
-    a failed LOOKUP in the mines named in `fail_lookup_in`."""
+    LOOKUP rows for the names in `lookup` (one gnm2 gene, `lookup_gene`, as a synonym
+    often is), and a failed LOOKUP in the mines named in `fail_lookup_in`. The symbol
+    records ON given genes (a ONE OF query) come from `on_genes`, {gene ID: [symbols]},
+    and fail in the mines named in `fail_on_genes_in`."""
     def body(url):
         xml, _ = _parse(url)
         mine = url.split("/service/")[0].rsplit("/", 1)[-1]
+        if 'op="ONE OF"' in xml:
+            if mine in fail_on_genes_in:
+                return {"wasSuccessful": False, "results": [], "error": "boom"}
+            asked = set(re.findall(r"<value>([^<]+)</value>", xml))
+            rows = [[sym, gene] for gene, syms in (on_genes or {}).items() if gene in asked
+                    for sym in syms]
+            return {"wasSuccessful": True, "columnHeaders": ["GeneFunction > Symbol"] * 2,
+                    "results": rows}
         value = re.search(r'op="(?:=|LOOKUP)" value="([^"]+)"', xml).group(1)
         if 'path="GeneFunction.symbol"' in xml:
             rows = [[value, "", "Glyma.01G000100", "glyma.Wm82.gnm4.ann1.Glyma.01G000100",
@@ -455,9 +469,8 @@ def _by_query(symbols=(), lookup=(), fail_lookup_in=()):
         if 'op="LOOKUP"' in xml:
             if mine in fail_lookup_in:
                 return {"wasSuccessful": False, "results": [], "error": "boom"}
-            rows = [["Glyma.02G000200", "gnm2", "ann1",
-                     "glyma.Wm82.gnm2.ann1.Glyma.02G000200", "kinase"]] \
-                if value in lookup else []
+            name = lookup_gene.rsplit(".ann1.", 1)[1]
+            rows = [[name, "gnm2", "ann1", lookup_gene, "kinase"]] if value in lookup else []
             return {"wasSuccessful": True, "columnHeaders": ["Gene > Name"] * 5,
                     "results": rows}
         raise AssertionError(f"unexpected query {xml}")
@@ -479,7 +492,9 @@ def test_every_route_runs_even_when_a_symbol_matches(mine):
     # the gene a symbol record names comes first; the synonym-only one is marked
     assert head.index("Glyma.01G000100: mine symbol record 'Abc1'") < head.index(
         "Glyma.02G000200: identifier lookup 'Abc1'")
-    assert head.count("No curated or mine symbol record names this gene") == 1
+    # only the synonym-only gene is marked, and only for the name asked
+    assert head.count("No symbol record") == 1
+    assert "No symbol record for 'Abc1' names this gene" in head
 
 
 def test_routes_that_agree_are_shown_on_one_gene(mine):
@@ -504,7 +519,7 @@ def test_a_locus_name_resolves_through_the_identifier_lookup(mine):
     out = M._gene_symbol({"symbol": "Abc1", "taxon": "Glycine max"})
     assert "identifier lookup" in out and "list upload" in out
     assert "glyma.Wm82.gnm2.ann1.Glyma.02G000200" in out and "gnm2" in out
-    assert "No curated or mine symbol record names this gene" in out
+    assert "No symbol record for 'Abc1' names this gene" in out
     assert any('path="Gene" op="LOOKUP" value="Abc1"' in x for x in _lookups(mine))
 
 
@@ -723,13 +738,6 @@ def test_without_a_catalog_routing_falls_back_to_the_guess(mine):
     assert "[mine: viciamine]" in out and "/viciamine/service" in mine["urls"][0]
 
 
-def test_an_explicit_mine_is_never_vetoed(mine, catalog):
-    """'mine' is the caller's own assertion — a brand-new mine the catalog predates must
-    not be blocked by our staleness."""
-    mine["body"] = {"wasSuccessful": True, "columnHeaders": ["Gene > Name"],
-                    "results": [["G"]]}
-    out = M._gene_proteins({"gene": "G", "mine": "brandnewmine"})
-    assert "[mine: brandnewmine]" in out
 
 
 # --- response cache -------------------------------------------------------------------
@@ -744,17 +752,18 @@ def test_an_identical_query_is_not_reissued(mine):
     assert len(mine["urls"]) == 1, "the second identical query must not hit the network"
 
 
-def test_the_cache_key_separates_mine_and_query_but_not_page(mine):
+def test_the_cache_key_separates_scope_and_query_but_not_page(mine):
     """A cache that ignored the mine or the query would answer one question with
     another's rows. The page size is not part of the question: the whole result is
     fetched once, and a different page of it costs nothing."""
     mine["body"] = {"wasSuccessful": True, "columnHeaders": ["Gene > Name"],
                     "results": [["G"]]}
     M._gene_families({"gene": "G"})
-    M._gene_families({"gene": "G", "mine": "glycinemine"})   # different mine
+    M._gene_families({"gene": "G", "taxon": "Glycine max"})  # other mines, filtered
     M._gene_families({"gene": "OTHER"})                      # different xml
     M._gene_families({"gene": "G", "max_results": 3})        # same question, other page
-    assert len(mine["urls"]) == 3 and len(set(mine["urls"])) == 3
+    queries = [u for u in mine["urls"] if "/query/results" in u]
+    assert len(queries) == 3 and len(set(queries)) == 3
 
 
 def test_a_repeated_family_members_call_reuses_both_of_its_round_trips(mine):
@@ -1403,7 +1412,7 @@ def test_mine_search_expands_a_genus_into_its_species_in_legumemine(
              urllib.parse.parse_qs(urllib.parse.urlparse(u).query)
              .get("facet_organism.shortName", [None])[0]) for u in urls if "/search?" in u}
     assert orgs == {("legumemine", "G. max"), ("glycinemine", None)}
-    assert "1 in both" in out
+    assert "sources — legumemine and glycinemine agree on all 1 row(s)." in out
 
 
 def test_mine_search_failure_is_an_error_not_an_empty_result(mine, monkeypatch):
@@ -1440,10 +1449,10 @@ def _by_mine(rows_by_mine, cols=("Gene > Name", "Gene > Assembly Version")):
     return fake
 
 
-def test_every_mine_tool_takes_the_same_taxon_and_mine():
+def test_every_mine_tool_takes_the_same_taxon():
     for tool in M.mine_tools():
         props = tool.parameters["properties"]
-        assert "taxon" in props and "mine" in props, tool.name
+        assert "taxon" in props, tool.name
         assert "target_taxon" not in props, tool.name
 
 
@@ -1479,7 +1488,8 @@ def test_rows_spelled_differently_in_the_two_mines_are_one_row(mine, catalog, mo
     monkeypatch.setattr(M, "_get", _by_mine({"legumemine": [[ids[0], "gnm2"]],
                                              "arachismine": [[ids[1], "gnm2"]]}))
     out = M._gene_proteins({"gene": ids[0]})
-    assert "1 distinct row(s): 1 in both" in out and f"  {ids[0]} | gnm2 | both" in out
+    assert "legumemine and arachismine agree on all 1 row(s)" in out
+    assert f"  {ids[0]} | gnm2" in out and "| both" not in out
 
 
 def test_a_failed_mine_leaves_partial_results_from_the_other(mine, catalog, monkeypatch):
@@ -1491,9 +1501,6 @@ def test_a_failed_mine_leaves_partial_results_from_the_other(mine, catalog, monk
     assert "Glyma.12G040000 | gnm4" in out
 
 
-def test_an_explicit_mine_is_queried_alone(mine, catalog):
-    M._gene_proteins({"gene": "Glyma.12G040000", "mine": "legumemine"})
-    assert all("/legumemine/" in u for u in mine["urls"])
 
 
 def test_taxon_filters_rows_and_adds_its_genus_mine(mine, catalog):
@@ -1526,8 +1533,8 @@ def test_a_gene_id_spelled_differently_is_retried(mine, monkeypatch):
                 "results": [["GHMM2H", "gnm2"]] if hit else []}
     monkeypatch.setattr(M, "_get", fake)
     out = M._gene_proteins({"gene": "arahy.Tifrunner.gnm2.ann1.Arahy.GHMM2H",
-                            "mine": "arachismine"})
-    assert ("arachismine spells arahy.Tifrunner.gnm2.ann1.Arahy.GHMM2H as "
+                            "taxon": "Arachis hypogaea"})
+    assert ("spells arahy.Tifrunner.gnm2.ann1.Arahy.GHMM2H as "
             "arahy.Tifrunner.gnm2.ann1.GHMM2H; its rows are for that ID.") in out
     assert "GHMM2H | gnm2" in out
     assert M._other_spellings("arahy.Tifrunner.gnm2.ann1.GHMM2H") == [
@@ -1607,6 +1614,152 @@ def test_the_summary_places_a_match_on_the_other_annotations(mine, monkeypatch):
     mine["body"] = _by_query(lookup={"Abc1"})
     out = M._gene_symbol({"symbol": "Abc1", "taxon": "Glycine max"})
     head = out.split("\n--- ")[0]
-    assert ("    the same gene on its strain's other annotations: Wm82.gnm4.ann1 "
-            "Glyma.02G000200 (same gene name)") in head
+    assert ("    the same gene on its strain's other annotations: "
+            "glyma.Wm82.gnm4.ann1.Glyma.02G000200 (same gene name)") in head
     assert "Wm82.gnm6.ann1.PKSW: not checked" in head
+
+
+# --- a synonym-only gene's symbols under other names, and full IDs throughout ---------
+def _place_on_gnm4(monkeypatch, name):
+    """lis_gene's translation, faked: the gnm2 gene is `name` on gnm4 too."""
+    monkeypatch.setattr(M, "_other_annotations", lambda gene_id, skip_stems=(): (
+        [("Wm82.gnm4.ann1.T8TQ", f"glyma.Wm82.gnm4.ann1.{name}", "same gene name")], []))
+
+
+def _head(args=None):
+    out = M._gene_symbol(args or {"symbol": "Abc1", "taxon": "Glycine max"})
+    return out.split("\n--- ")[0]
+
+
+def test_a_synonym_only_gene_shows_its_curated_symbol_under_another_name(
+        mine, catalog, monkeypatch):
+    """A locus name kept only as a synonym (here on gnm2) often reaches the gene a curated
+    record holds under its molecular name (on gnm4). 'No curated or mine symbol record
+    names this gene' was false there; the reply now shows that record beside the synonym,
+    matched through lis_gene's translation, never by bare name."""
+    _place_on_gnm4(monkeypatch, "Glyma.12G040000")
+    mine["body"] = _by_query(lookup={"Abc1"},
+                             lookup_gene="glyma.Wm82.gnm2.ann1.Glyma.12G040000",
+                             on_genes={"glyma.Wm82.gnm4.ann1.Glyma.12G040000": ["GmNARK"]})
+    head = _head()
+    assert ("No symbol record for 'Abc1' names this gene, but it has symbols under other "
+            "names: GmNARK (curated, DOI 10.1126/science.1077937) on "
+            "glyma.Wm82.gnm4.ann1.Glyma.12G040000") in head
+    # one batched query per mine, covering the gene's IDs on every annotation found
+    one_of = [x for x in (_parse(u)[0] for u in mine["urls"]) if 'op="ONE OF"' in x]
+    assert one_of
+    assert all("<value>glyma.Wm82.gnm4.ann1.Glyma.12G040000</value>" in x
+               and "<value>glyma.Wm82.gnm2.ann1.Glyma.12G040000</value>" in x for x in one_of)
+
+
+def test_a_mine_symbol_record_on_the_gene_is_shown_too(mine, catalog, monkeypatch):
+    _place_on_gnm4(monkeypatch, "Glyma.02G000200")
+    mine["body"] = _by_query(lookup={"Abc1"},
+                             on_genes={"glyma.Wm82.gnm4.ann1.Glyma.02G000200": ["GmXyz1"]})
+    assert "GmXyz1 (symbol record) on glyma.Wm82.gnm4.ann1.Glyma.02G000200" in _head()
+
+
+def test_no_other_symbol_is_claimed_only_when_every_check_completed(mine, catalog, monkeypatch):
+    _place_on_gnm4(monkeypatch, "Glyma.02G000200")
+    mine["body"] = _by_query(lookup={"Abc1"})
+    assert ("No symbol record names this gene, under 'Abc1' or any other name (checked on "
+            "its 1 ID(s) here and 1 on its strain's other annotations)") in _head()
+    M.reset_cache()
+    mine["body"] = _by_query(lookup={"Abc1"}, fail_on_genes_in={"glycinemine"})
+    head = _head()
+    assert "or any other name" not in head
+    assert ("whether it has symbols under other names is unsettled (not every check "
+            "completed: not every mine answered for its symbol records)") in head
+
+
+def test_the_name_asked_is_never_reported_as_another_name(mine, catalog, monkeypatch):
+    _place_on_gnm4(monkeypatch, "Glyma.02G000200")
+    mine["body"] = _by_query(lookup={"Abc1"},
+                             on_genes={"glyma.Wm82.gnm4.ann1.Glyma.02G000200": ["ABC1"]})
+    assert "under 'Abc1' or any other name" in _head()
+
+
+def test_genes_past_the_cap_are_not_placed_and_the_reply_says_so(mine, catalog, monkeypatch):
+    monkeypatch.setattr(M, "OTHER_ANNOTATIONS_GENES", 0)
+    mine["body"] = _by_query(lookup={"Abc1"})
+    head = _head()
+    assert "the same gene on its strain's other annotations" not in head
+    assert "its other annotations were not checked" in head
+    assert "or any other name" not in head
+
+
+def test_the_cap_on_placed_genes_is_ten():
+    assert M.OTHER_ANNOTATIONS_GENES == 10
+
+
+def test_every_gene_id_in_the_summary_is_fully_qualified(mine, catalog, monkeypatch):
+    """The summary printed 'Wm82.gnm4.ann1 Glyma.02G000200': an annotation and a bare
+    name. A model that joined them quoted an ID no tool had printed."""
+    _place_on_gnm4(monkeypatch, "Glyma.02G000200")
+    mine["body"] = _by_query(lookup={"Abc1"})
+    head = _head()
+    assert "  Glyma.02G000200 — glyma.Wm82.gnm2.ann1.Glyma.02G000200: identifier lookup" in head
+    assert "annotations: glyma.Wm82.gnm4.ann1.Glyma.02G000200 (same gene name)" in head
+    assert not re.search(r"\bgnm\d+\.ann\d+ Glyma", head)
+
+
+def test_one_of_constraints_send_each_value_escaped():
+    xml = M._pathquery(["Gene.name"], [("Gene.primaryIdentifier", "ONE OF", ["a", 'b"/><x'])])
+    assert ('<constraint path="Gene.primaryIdentifier" op="ONE OF"><value>a</value>'
+            '<value>b"/&gt;&lt;x</value></constraint>') in xml
+
+
+def test_a_catalog_symbol_takes_the_spelling_its_synopsis_uses():
+    record = {"synopsis": "GmSHMT08 and GmSNAP18 are co-regulated"}
+    assert M._symbol_spelling("gmshmt08", record) == "GmSHMT08"
+    assert M._symbol_spelling("gmnark", {"synopsis": "no symbol here"}) == "gmnark"
+
+
+def test_a_gene_with_no_counterpart_says_so_when_no_symbol_is_found(mine, catalog, monkeypatch):
+    """A synonym on a gnm2 gene that lis_gene places on no other annotation: the reader
+    is told, since that is why it cannot be carried to a newer assembly."""
+    monkeypatch.setattr(M, "_other_annotations", lambda gene_id, skip_stems=(): ([], []))
+    mine["body"] = _by_query(lookup={"Abc1"})
+    assert "lis_gene places it on none of its strain's other annotations" in _head()
+
+
+def test_a_placement_that_could_not_be_checked_keeps_absence_unsettled(
+        mine, catalog, monkeypatch):
+    monkeypatch.setattr(M, "_other_annotations", lambda gene_id, skip_stems=(): (
+        [], ["Wm82.gnm4.ann1.T8TQ: not checked (error: boom)"]))
+    mine["body"] = _by_query(lookup={"Abc1"})
+    head = _head()
+    assert "or any other name" not in head
+    assert "not every other annotation could be checked" in head
+
+
+# --- which mines answered, said plainly ------------------------------------------------
+def test_a_symbol_miss_names_the_mines_it_asked(mine, catalog):
+    mine["body"] = _by_query()
+    out = M._gene_symbol({"symbol": "Abc1", "taxon": "Glycine max"})
+    assert "symbol records (GeneFunction.symbol) in legumemine and glycinemine" in out
+    assert "the mines'" not in out
+
+
+def test_without_a_taxon_the_reply_says_only_legumemine_answered(mine, catalog):
+    mine["body"] = _by_query()
+    out = M._gene_symbol({"symbol": "Abc1"})
+    assert "in legumemine" in out
+    assert "Without a taxon only legumemine answered: name the species as 'taxon'" in out
+
+
+def test_a_symbol_hit_names_the_mines_asked(mine, catalog):
+    mine["body"] = _by_query(symbols={"Abc1"})
+    head = M._gene_symbol({"symbol": "Abc1", "taxon": "Glycine max"}).split("\n--- ")[0]
+    assert "\nMines asked: legumemine and glycinemine." in head
+    assert "Without a taxon" not in head
+
+
+def test_mines_that_differ_keep_the_per_row_detail(mine, catalog, monkeypatch):
+    ids = ("glyma.Wm82.gnm4.ann1.Glyma.12G040000", "glyma.Wm82.gnm6.ann1.Glyma.12G040000")
+    monkeypatch.setattr(M, "_get", _by_mine({"legumemine": [[ids[0], "gnm4"]],
+                                             "glycinemine": [[ids[1], "gnm6"]]}))
+    out = M._gene_proteins({"gene": "Glyma.12G040000", "taxon": "Glycine max"})
+    assert "Merged: 2 distinct row(s): 0 in both, 1 legumemine only, 1 glycinemine only" in out
+    assert "| legumemine" in out and "| glycinemine" in out
+    assert "agree on all" not in out
