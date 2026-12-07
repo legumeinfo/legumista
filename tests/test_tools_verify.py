@@ -130,3 +130,21 @@ def test_a_bare_gene_name_is_checked_in_legumemine_only(monkeypatch):
     assert V.verify_gene("Glyma.12G040000") == (
         "NOT FOUND", "gene Glyma.12G040000 — NOT FOUND in legumemine")
     assert calls == ["legumemine"]
+
+
+def test_dois_in_markdown_and_prose_are_extracted_whole_and_nothing_more():
+    """Markdown round a DOI (`code`, **bold**) is not part of it; neither is the sentence
+    punctuation after it, nor a parenthesis it sits in. Parentheses inside one stay."""
+    text = ("See `10.1093/plphys/kiad999999` and **10.1111/pbi.12216**, also "
+            "(doi 10.1000/XYZ.1). Then 10.1016/S0014-5793(01)03313-0; and "
+            "<https://doi.org/10.1128/aem.02567-10>.")
+    assert V.extract_ids(text)["dois"] == [
+        "10.1093/plphys/kiad999999", "10.1111/pbi.12216", "10.1000/xyz.1",
+        "10.1016/s0014-5793(01)03313-0", "10.1128/aem.02567-10"]
+
+
+def test_a_doi_outside_the_prose_pattern_can_still_be_passed_explicitly(monkeypatch):
+    seen = []
+    monkeypatch.setattr(V, "verify_doi", lambda d, title="": (seen.append(d), ("FOUND", d))[1])
+    V._verify({"dois": ["10.1002/(SICI)1097-4636(199812)43:4<338::AID-JBM1>3.0.CO;2-G"]})
+    assert seen == ["10.1002/(SICI)1097-4636(199812)43:4<338::AID-JBM1>3.0.CO;2-G"]

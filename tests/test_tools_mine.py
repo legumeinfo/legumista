@@ -468,12 +468,33 @@ def _lookups(mine):
     return [x for x in (_parse(u)[0] for u in mine["urls"]) if 'op="LOOKUP"' in x]
 
 
-def test_a_found_symbol_makes_no_identifier_lookup(mine):
-    """The symbol routes answer as before; the lookup is only for a name they miss."""
-    mine["body"] = _by_query(symbols={"Abc1"})
+def test_every_route_runs_even_when_a_symbol_matches(mine):
+    """Stopping at the first hit hid a disagreeing synonym; every route runs, and the
+    reply opens with what each found."""
+    mine["body"] = _by_query(symbols={"Abc1"}, lookup={"Abc1"})
     out = M._gene_symbol({"symbol": "Abc1", "taxon": "Glycine max"})
-    assert "Glyma.01G000100" in out
-    assert not _lookups(mine)
+    assert _lookups(mine)
+    head = out.split("\n--- ")[0]
+    assert "2 gene(s), found by 2 of 3 route(s)" in head
+    # the gene a symbol record names comes first; the synonym-only one is marked
+    assert head.index("Glyma.01G000100: mine symbol record 'Abc1'") < head.index(
+        "Glyma.02G000200: identifier lookup 'Abc1'")
+    assert head.count("No curated or mine symbol record names this gene") == 1
+
+
+def test_routes_that_agree_are_shown_on_one_gene(mine):
+    def body(url):
+        xml, _ = _parse(url)
+        if 'op="LOOKUP"' in xml and 'value="Abc1"' in xml:
+            return {"wasSuccessful": True, "columnHeaders": ["Gene > Name"] * 5, "results": [
+                ["Glyma.01G000100", "gnm2", "ann1", "glyma.Wm82.gnm2.ann1.Glyma.01G000100", "x"]]}
+        return _by_query(symbols={"GmAbc1"})(url)
+    mine["body"] = body
+    out = M._gene_symbol({"symbol": "Abc1", "taxon": "Glycine max"})
+    head = out.split("\n--- ")[0]
+    assert "1 gene(s), found by 2 of 3 route(s)" in head
+    assert ("Glyma.01G000100: mine symbol record 'GmAbc1', via the species prefix "
+            "(Wm82.gnm4.ann1); identifier lookup 'Abc1' (Wm82.gnm2.ann1)") in head
 
 
 def test_a_locus_name_resolves_through_the_identifier_lookup(mine):
@@ -483,6 +504,7 @@ def test_a_locus_name_resolves_through_the_identifier_lookup(mine):
     out = M._gene_symbol({"symbol": "Abc1", "taxon": "Glycine max"})
     assert "identifier lookup" in out and "list upload" in out
     assert "glyma.Wm82.gnm2.ann1.Glyma.02G000200" in out and "gnm2" in out
+    assert "No curated or mine symbol record names this gene" in out
     assert any('path="Gene" op="LOOKUP" value="Abc1"' in x for x in _lookups(mine))
 
 
@@ -490,17 +512,17 @@ def test_a_miss_retries_with_the_species_symbol_prefix(mine):
     """LIS symbols carry a species prefix; a bare locus name misses them."""
     mine["body"] = _by_query(symbols={"CaAbc1"})
     out = M._gene_symbol({"symbol": "Abc1", "taxon": "Cicer arietinum"})
-    assert "With Cicer arietinum's symbol prefix, 'CaAbc1', as a symbol" in out
-    assert "Glyma.01G000100" in out
+    assert "Glyma.01G000100: mine symbol record 'CaAbc1', via the species prefix" in out
 
 
 def test_a_miss_reports_both_fallbacks_when_both_find_genes(mine):
-    """A synonym and a prefixed curated symbol can both answer; the second is often the
-    better one (fully qualified, current assembly), so neither may hide the other."""
+    """A synonym and a prefixed symbol can name different genes; neither hides the
+    other, and the one a symbol record names is listed first."""
     mine["body"] = _by_query(symbols={"GmAbc1"}, lookup={"Abc1"})
     out = M._gene_symbol({"symbol": "Abc1", "taxon": "Glycine max"})
-    assert out.index("identifier lookup for 'Abc1'") < out.index("'GmAbc1', as a symbol")
-    assert "glyma.Wm82.gnm2.ann1.Glyma.02G000200" in out and "Glyma.01G000100" in out
+    head = out.split("\n--- ")[0]
+    assert head.index("Glyma.01G000100: mine symbol record 'GmAbc1'") < head.index(
+        "Glyma.02G000200: identifier lookup 'Abc1'")
 
 
 def test_a_prefixed_name_is_not_prefixed_again(mine):
@@ -535,8 +557,8 @@ def test_a_prefix_hit_does_not_hide_a_failed_check_of_the_bare_name(mine):
         return _by_query(symbols={"GmAbc1"})(url)
     mine["body"] = body
     out = M._gene_symbol({"symbol": "Abc1", "taxon": "Glycine max"})
-    assert "some checks did not complete" in out and "symbol records for 'Abc1'" in out
-    assert "With Glycine max's symbol prefix, 'GmAbc1'" in out
+    assert "Some checks did not complete" in out and "symbol records for 'Abc1': error" in out
+    assert "mine symbol record 'GmAbc1', via the species prefix" in out
 
 
 def test_a_failed_lookup_is_not_reported_as_absence(mine):
@@ -843,25 +865,47 @@ def _search_then_names(symbols=()):
     return body
 
 
-def test_a_name_like_description_miss_is_tried_as_a_gene_name(mine):
-    """Descriptions rarely carry gene names; a name searched there is also resolved."""
+def test_a_name_like_description_miss_points_to_the_name_tool(mine):
+    """A pointer, not an inline answer: this tool's results stay descriptions only."""
     mine["body"] = _search_then_names(symbols={"Abc1"})
     out = M._gene_search({"query": "Abc1", "taxon": "Glycine max"})
-    assert "no genes in" in out
-    assert "'Abc1' also resolves as a gene name" in out and "Glyma.01G000100" in out
+    assert "'Abc1' reads as a gene name" in out and "mine_gene_symbol does" in out
+    assert "Glyma.01G000100" not in out
+    assert not any('GeneFunction.symbol' in _parse(u)[0] for u in mine["urls"])
+
+
+def test_matches_only_inside_longer_words_count_as_a_miss(mine):
+    """'Dt1' matched 344 'CDT1-like' descriptions and nothing else."""
+    mine["body"] = {"wasSuccessful": True, "columnHeaders": ["Id", "G", "S", "Description"],
+                    "results": [["glyma.X.gnm1.ann1.G1", "Glycine", "max", "CDT1-like protein"]]}
+    out = M._gene_search({"query": "Dt1", "taxon": "Glycine max"})
+    assert "occurs only as part of longer words in 1 of the 1 rows: CDT1 (1)." in out
+    assert "'Dt1' reads as a gene name" in out
+    M.reset_cache()
+    mine["body"] = {"wasSuccessful": True, "columnHeaders": ["Id", "G", "S", "Description"],
+                    "results": [["glyma.X.gnm1.ann1.G1", "Glycine", "max", "Dt1 protein"],
+                                ["glyma.X.gnm1.ann1.G2", "Glycine", "max", "CDT1-like"]]}
+    assert "reads as a gene name" not in M._gene_search({"query": "Dt1", "taxon": "Glycine max"})
+
+
+def test_a_name_like_keyword_miss_points_to_the_name_tool(mine):
+    mine["body"] = {"wasSuccessful": True, "results": [], "facets": {}}
+    out = M._keyword_search({"query": "Abc1"})
+    assert "'Abc1' reads as a gene name" in out
+    assert "reads as a gene name" not in M._keyword_search({"query": "kinase"})
 
 
 def test_a_word_or_a_family_search_is_not_tried_as_a_name(mine):
     mine["body"] = _search_then_names(symbols={"kinase", "Abc1"})
-    assert "also resolves" not in M._gene_search({"query": "kinase"})
+    assert "reads as a gene name" not in M._gene_search({"query": "kinase"})
     mine["body"] = {"wasSuccessful": True, "columnHeaders": ["x"], "results": []}
-    assert "also resolves" not in M._gene_search({"query": "Abc1", "search": "families"})
+    assert "reads as a gene name" not in M._gene_search({"query": "Abc1", "search": "families"})
 
 
-def test_a_name_that_resolves_nowhere_adds_nothing(mine):
+def test_the_description_search_never_runs_the_name_routes(mine):
     mine["body"] = _search_then_names()
-    out = M._gene_search({"query": "Abc1", "taxon": "Glycine max"})
-    assert "also resolves" not in out and "No gene named" not in out
+    M._gene_search({"query": "Abc1", "taxon": "Glycine max"})
+    assert not any('op="LOOKUP"' in _parse(u)[0] for u in mine["urls"])
 
 
 # --- trait misses list the mine's trait names -----------------------------------------
@@ -1229,8 +1273,24 @@ def test_gene_search_flags_a_term_found_only_inside_a_longer_word(mine):
     mine["body"] = _search_body(["Gp32 n=1 Tax=Roseibium sp. TrichSKD4",
                                  "putative CHS protein"])
     out = M._gene_search({"query": "CHS"})
-    assert "1 of the 2 rows contain 'CHS' only inside a longer word" in out
-    assert "Arahy.G00000" in out.split("only inside a longer word")[1]
+    assert "'CHS' occurs only as part of longer words in 1 of the 2 rows: TrichSKD4 (1)." in out
+    assert "do not match" not in out          # no verdict: the reader judges
+
+
+def test_part_word_matches_are_named_but_not_judged(mine):
+    """Only the longer word shows whether it is the thing sought: 'Dt1' is inside both
+    'GmDt1' (the same gene) and 'CDT1' (another). The words are named, none is called a
+    non-match, and the pointer (true either way) is added."""
+    mine["body"] = _search_body(["SNAP18 protein", "GmSNAP-like", "xSNAPy domain"])
+    out = M._gene_search({"query": "SNAP"})
+    assert ("'SNAP' occurs only as part of longer words in 3 of the 3 rows: "
+            "SNAP18 (1), GmSNAP (1), xSNAPy (1).") in out
+    assert "do not match" not in out and "'SNAP' reads as a gene name" in out
+
+
+def test_a_whole_word_match_needs_no_pointer(mine):
+    mine["body"] = _search_body(["TFL1-like protein", "CDT1 protein"])
+    assert "reads as a gene name" not in M._gene_search({"query": "TFL1"})
 
 
 def test_gene_search_finds_families_largest_first(mine):
@@ -1529,3 +1589,24 @@ def test_a_mine_without_the_family_is_left_out_and_the_reply_says_why(
     out = M._gene_family_members({"family": "Legume.fam3.10524", "taxon": "phavu"})
     assert "phaseolusmine was not queried: it has no gene family Legume.fam3.10524." in out
     assert not any("/phaseolusmine/" in u and "format=json" in u for u in mine["urls"])
+
+
+def test_part_words_are_counted_wherever_they_sit_in_a_long_description(mine):
+    """The word is found anywhere in the description, not only in its first characters,
+    and the list is capped with a count of the rest."""
+    long_desc = "x " * 100 + "CDT1-like protein"
+    mine["body"] = _search_body([long_desc] + [f"WDt1{i} protein" for i in range(9)])
+    out = M._gene_search({"query": "Dt1"})
+    assert "CDT1 (1)" in out and "and 2 other word(s)." in out
+
+
+def test_the_summary_places_a_match_on_the_other_annotations(mine, monkeypatch):
+    monkeypatch.setattr(M, "_other_annotations", lambda gene_id, skip_stems=(): (
+        [("Wm82.gnm4.ann1.T8TQ", "glyma.Wm82.gnm4.ann1.Glyma.02G000200", "same gene name")],
+        ["Wm82.gnm6.ann1.PKSW: not checked (error: boom)"]))
+    mine["body"] = _by_query(lookup={"Abc1"})
+    out = M._gene_symbol({"symbol": "Abc1", "taxon": "Glycine max"})
+    head = out.split("\n--- ")[0]
+    assert ("    the same gene on its strain's other annotations: Wm82.gnm4.ann1 "
+            "Glyma.02G000200 (same gene name)") in head
+    assert "Wm82.gnm6.ann1.PKSW: not checked" in head

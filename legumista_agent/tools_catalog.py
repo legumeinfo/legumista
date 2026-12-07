@@ -232,7 +232,24 @@ def catalog_stamp(ctl) -> str:
     )
 
 
+# One token with a digit or an inner capital: 'TFL1', 'WI12', 'alpha-SNAP', 'SGR', not
+# 'kinase' or 'Kinase'. Used only to decide whether a miss should name the tool that
+# resolves gene names.
+_NAME_LIKE = re.compile(r"(?=\S*(?:\d|(?<=.)[A-Z]))[A-Za-z][A-Za-z0-9._-]{1,24}")
+
+
+def looks_like_gene_name(text):
+    return bool(_NAME_LIKE.fullmatch((text or "").strip()))
+
+
 _ABBREV_LEAD = re.compile(r"^([a-z]{4,6})\.(.+)$")
+
+
+def collection_abbrev(ctl, record):
+    """A collection's species abbreviation ('glyma'), from the record or its taxon."""
+    taxa = (getattr(ctl, "document", None) or {}).get("taxa") or {}
+    return (record.get("scientific_name_abbrev")
+            or (taxa.get(f"{record.get('genus')}/{record.get('species')}") or {}).get("abbrev"))
 
 
 def match_collections(ctl, identifier, within=""):
@@ -249,11 +266,8 @@ def match_collections(ctl, identifier, within=""):
     exact = [c for c in pool if c["id"] == identifier]
     if exact:
         return exact, True
-    taxa = (getattr(ctl, "document", None) or {}).get("taxa") or {}
-
     def abbrev_of(c):
-        return (c.get("scientific_name_abbrev")
-                or (taxa.get(f"{c.get('genus')}/{c.get('species')}") or {}).get("abbrev"))
+        return collection_abbrev(ctl, c)
 
     abbrev, rest = "", identifier
     lead = _ABBREV_LEAD.match(identifier)
@@ -477,6 +491,16 @@ def _survey(args) -> str:
     lines.append(f"\n{scope}: {total} collections across {len(types)} data types")
     for name, count in types.items():
         lines.append(f"  {name:<20} {count:>5}")
+    taking_part = pairwise_participation(ctl, genus, species)
+    if taking_part:
+        lines.append(f"\n{scope} also takes part in pairwise files, which are filed under "
+                     "one of the two species, often the partner (lis_synteny reads them):")
+        for kind, label in _PAIRWISE_KINDS:
+            assemblies = taking_part.get(kind) or {}
+            if assemblies:
+                partners = set().union(*assemblies.values())
+                lines.append(f"  {label}: {len(assemblies)} of its assemblies, with "
+                             f"{len(partners)} partner assembl{'y' if len(partners) == 1 else 'ies'}")
     return _cap("\n".join(lines))
 
 
@@ -487,8 +511,8 @@ def _lineage(args) -> str:
         return catalog_unavailable()
     identifier = (args.get("collection") or "").strip()
     if not identifier:
-        return ("error: missing 'collection' — a collection id such as "
-                "'Wm82.gnm4.ann1.T8TQ' (lis_find prints these).")
+        return ("error: missing 'collection' — a collection id as lis_find prints it "
+                "(<strain>.gnmN.annN.<key>).")
     # Accept a full path as well as a bare id; agents carry paths around.
     if "/" in identifier:
         identifier = identifier.rstrip("/").split("/")[-1]
@@ -608,6 +632,56 @@ _TYPE_GLOSS = {
 }
 
 
+# Pairwise file kinds, as the catalog's `pairwise` index names them, and how to say them.
+_PAIRWISE_KINDS = (("synteny", "synteny"), ("alignment", "whole-genome alignments"))
+
+
+def pairwise_participation(ctl, genus: str = "", species: str = "") -> dict:
+    """{kind: {assembly: partner assemblies}} for every assembly of the scope (one
+    species, a genus, or the whole store) in the catalog's pairwise index, on either side.
+
+    A pairwise file is stored once, under one of its two genomes, so counting collections
+    by the species they are filed under misses the other species entirely: Medicago owns
+    no synteny collection yet takes part in ten pairs. Collection counts stay as they are
+    (they must agree with lis_find); this is the participation beside them."""
+    species = "" if species in ("", "GENUS") else species
+    abbrevs = {}
+    for c in ctl.collections:
+        ab = collection_abbrev(ctl, c)
+        if ab and (not genus or c.get("genus") == genus) and \
+                (not species or c.get("species") == species):
+            abbrevs.setdefault(ab, (c.get("genus"), c.get("species")))
+    out = {}
+    for pair in ctl.pairwise():
+        for own, other in ((pair["a"], pair["b"]), (pair["b"], pair["a"])):
+            if own != other and own.split(".")[0] in abbrevs:
+                out.setdefault(pair.get("kind", ""), {}).setdefault(own, set()).add(other)
+    return out
+
+
+def _species_pairwise(ctl) -> dict:
+    """{(genus, species): {kind: number of distinct partner assemblies}}."""
+    by_abbrev = {}
+    for c in ctl.collections:
+        ab = collection_abbrev(ctl, c)
+        if ab:
+            by_abbrev.setdefault(ab, (c["genus"], c["species"]))
+    out = {}
+    for pair in ctl.pairwise():
+        for own, other in ((pair["a"], pair["b"]), (pair["b"], pair["a"])):
+            key = by_abbrev.get(own.split(".")[0])
+            if key and own != other:
+                out.setdefault(key, {}).setdefault(pair.get("kind", ""), set()).add(other)
+    return {k: {kind: len(v) for kind, v in kinds.items()} for k, kinds in out.items()}
+
+
+def _pairwise_phrase(kinds: dict) -> str:
+    """'synteny with 10 assemblies, whole-genome alignments with 3 assemblies'."""
+    parts = [f"{label} with {kinds[kind]} assembl{'y' if kinds[kind] == 1 else 'ies'}"
+             for kind, label in _PAIRWISE_KINDS if kinds.get(kind)]
+    return ", ".join(parts)
+
+
 def catalog_map() -> str:
     """The resident map, or "" when no catalog is loaded.
 
@@ -652,10 +726,20 @@ def catalog_map() -> str:
         f"Types: {gloss}",
         "",
     ]
+    pairwise = _species_pairwise(ctl)
+    if pairwise:     # explained only when some species has pairs, as the glossary is
+        lines += [
+            "`pairwise:` the other assemblies a species' genomes are compared with in",
+            "synteny or whole-genome alignment files. Each such file is filed under one of",
+            "its two species, so a species can take part with no collection of that type;",
+            "lis_synteny reads them for either species.",
+            "",
+        ]
     for (genus, species), types in sorted(census.items()):
         meta = taxa.get(f"{genus}/{species}", {})
         tags = [x for x in (meta.get("commonName"), meta.get("abbrev")) if x]
         label = f"{genus} {species}" + (f" ({', '.join(tags)})" if tags else "")
         counts = " ".join(f"{t}={n}" for t, n in sorted(types.items()))
-        lines.append(f"{label}: {counts}")
+        phrase = _pairwise_phrase(pairwise.get((genus, species), {}))
+        lines.append(f"{label}: {counts}" + (f" | pairwise: {phrase}" if phrase else ""))
     return "\n".join(lines) + "\n"

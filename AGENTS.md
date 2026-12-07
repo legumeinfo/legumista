@@ -138,10 +138,17 @@ parameter descriptions, and tool output.
 - **Purpose.** Legumista is an efficient means for AI models to help themselves, not a
   tutor. Assume a capable consumer that makes its own decisions. Supply what it cannot
   know (LIS's data, conventions and traps) and leave the reasoning to it.
-- **Style.** Clear and terse. Examples are legume examples (`Glycine max`,
-  `glyma.Wm82.gnm4.Gm12`), never generic ones (Homo sapiens, E. coli, `chr1`): a model
-  copies examples, and generic ones distract. No explanations of general biology or
-  bioinformatics, which a capable model already has.
+- **Style.** Clear and terse. No explanations of general biology or bioinformatics, which
+  a capable model already has.
+- **Identifiers are written as patterns, never as real values**:
+  `<abbrev>.<strain>.gnmN.annN.<name>`, `<contig>:<start>-<end>`, `LOC<number>`. A model
+  copies what it is shown: real example IDs turned up in calls (a marker ID in 11 runs of
+  questions about other things) and in answers (a made-up soybean ID built from a peanut
+  example). A copied pattern fails visibly instead of returning a real but unrelated
+  record, and no answer can leak into the tools through an example. Where a pattern cannot
+  show a convention, show a fragment that is not a whole identifier (`glyma`, `Gm12`,
+  `…annN.<rest>`). Other examples are legume ones (`Glycine max`, a soybean trait), never
+  generic ones (Homo sapiens, E. coli, `chr1`), which distract.
 - **Each kind of text has one place.**
   - `prompts/tools_native.md`, served as `instructions`: where to start (a table naming
     every tool), the LIS conventions a model cannot know, how to read a result, and the

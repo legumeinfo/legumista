@@ -48,7 +48,7 @@ from concurrent.futures import ThreadPoolExecutor
 from .results import count_phrase, fail
 from .tool import Tool
 from .tools_catalog import (catalog_stamp, catalog_unavailable, controller,
-                            match_collections, resolve_taxon)
+                            looks_like_gene_name, match_collections, resolve_taxon)
 from .tools_native import MAX_CHARS, _cap, _get_bytes, _validate_url
 
 MAX_RESULTS = int(os.environ.get("LEGUMISTA_LIS_MAX_RESULTS", "10"))
@@ -98,9 +98,9 @@ def _normalize_collection(spec):
     """
     spec = (spec or "").strip().rstrip("/")
     if not spec:
-        return None, ("error: missing 'collection' — a datastore path like "
-                      "'Glycine/max/annotations/Wm82.gnm4.ann1.T8TQ' (lis_find prints "
-                      "these), or a bare collection id.")
+        return None, ("error: missing 'collection' — a datastore path, "
+                      "'<Genus>/<species>/<type>/<id>' (lis_find prints these), or a bare "
+                      "collection id.")
     if spec.startswith(("http://", "https://")):
         spec = "/".join([p for p in spec.split("/") if p][2:])  # drop scheme + host
     parts = [p for p in spec.split("/") if p]
@@ -260,6 +260,9 @@ def _search_miss(ctl, genus, species, ctype, raw_query, limit, scope, where) -> 
     if _GENE_LIKE_RE.search(raw_query) or _QUALIFIED_GENE_RE.match(raw_query):
         miss += (" It reads as a gene ID, which no collection id contains: lis_gene "
                  "resolves gene IDs and symbols.")
+    elif looks_like_gene_name(raw_query):
+        miss += (" It reads as a gene name, which no collection id contains: "
+                 "mine_gene_symbol resolves gene names (symbols, locus names, synonyms).")
     return f"{miss} {stamp}"
 
 
@@ -472,8 +475,7 @@ def _annotation_for_gene(gene, collection):
     match = _QUALIFIED_GENE_RE.match(gene)
     if not match:
         return None, ("error: pass 'collection' (a path or id from lis_find), or a "
-                      "fully qualified gene ID like "
-                      "'glyma.Wm82.gnm4.ann1.Glyma.11G089400'.")
+                      "fully qualified gene ID, <abbrev>.<strain>.gnmN.annN.<name>.")
     abbrev, stem = match.group("abbrev"), match.group("stem")
     # The qualified ID carries the annotation stem but not the 4-character key, so the
     # key comes from the catalog -- this used to mean listing a directory.
@@ -972,6 +974,41 @@ def _species_of_genome(ctl, genome):
     return "", ""
 
 
+def _taxon_genomes(ctl, match):
+    """The assemblies of a resolved taxon (a species, or every species of a genus) that
+    take part in any pairwise file, on either side: {genome: set of partners}."""
+    species = "" if match.species in ("", "GENUS") else match.species
+    abbrevs = {c.get("scientific_name_abbrev") for c in ctl.collections
+               if c.get("genus") == match.genus and (not species or c.get("species") == species)}
+    abbrevs.discard(None)
+    genomes = {}
+    for pair in ctl.pairwise():
+        for own, other in ((pair["a"], pair["b"]), (pair["b"], pair["a"])):
+            if own.split(".")[0] in abbrevs:
+                genomes.setdefault(own, set()).add(other)
+    return genomes
+
+
+def _synteny_for_taxon(ctl, spec, match):
+    """lis_synteny given a taxon instead of an assembly: which of its assemblies have
+    synteny or alignment data, and with how many partners. From the catalog alone."""
+    species = "" if match.species in ("", "GENUS") else match.species
+    label = f"{match.genus} {species}".strip()
+    genomes = _taxon_genomes(ctl, match)
+    if not genomes:
+        return (f"no assembly of {label} appears in any synteny or alignment file in the "
+                f"catalog. This is a gap in the store, not a lookup failure. {catalog_stamp(ctl)}")
+    n = len(genomes)
+    lines = [f"{spec!r} is a taxon, {label}; synteny and alignments are published per "
+             f"assembly. {n} of its assemblies {'has' if n == 1 else 'have'} them:"]
+    for genome in sorted(genomes):
+        lines.append(f"  {genome}: {len(genomes[genome])} partner(s)")
+    lines.append("Pass one as 'genome' to list its partners; add 'partner' (and 'region') "
+                 "for the blocks.")
+    lines.append(catalog_stamp(ctl))
+    return "\n".join(lines)
+
+
 def _no_synteny_message(ctl, genome):
     """Route to an assembly that does have synteny, rather than reporting nothing.
 
@@ -979,6 +1016,10 @@ def _no_synteny_message(ctl, genome):
     arrives on a newer one. Naming the alternative turns a dead end into a next step.
     """
     genus, species = _species_of_genome(ctl, genome)
+    if not genus:          # never claim a species has nothing before knowing the species
+        return (f"no synteny or alignment data for {genome!r}: its abbreviation "
+                f"{genome.split('.')[0]!r} names no species in the catalog. An assembly is "
+                f"written <abbrev>.<strain>.gnmN. {catalog_stamp(ctl)}")
     available = sorted({p["a"] for p in ctl.pairwise()} | {p["b"] for p in ctl.pairwise()})
     same_species = [g for g in available if g.split(".")[0] == genome.split(".")[0]]
     lines = [f"no synteny or alignment data for {genome!r}."]
@@ -1066,10 +1107,22 @@ def _synteny(args) -> str:
     gene = (args.get("gene") or "").strip()
     genome = _genome_of(args.get("genome") or gene)
     if not genome:
-        return ("error: pass 'genome' (e.g. 'glyma.Wm82.gnm2') or 'gene' (a gene ID whose "
-                "assembly it will be taken from).")
+        return ("error: pass 'genome' (an assembly, <abbrev>.<strain>.gnmN, or a species) "
+                "or 'gene' (a gene ID whose assembly it will be taken from).")
     partner = (args.get("partner") or "").strip()
     region = (args.get("region") or "").strip()
+    if ".gnm" not in genome:
+        # Not an assembly: a species, genus, common name or abbreviation names several
+        # assemblies, and treating it as one would report a false absence.
+        match = resolve_taxon(genome, ctl)
+        if not match.ok:
+            return (f"error: {genome!r} is neither an assembly (<abbrev>.<strain>.gnmN), a "
+                    f"gene ID, nor a taxon the catalog knows. {match.problem()}")
+        genomes = _taxon_genomes(ctl, match)
+        if len(genomes) == 1 and (partner or region):
+            genome = next(iter(genomes))
+        else:
+            return _cap(_synteny_for_taxon(ctl, genome, match))
     cap = max(1, min(int(args.get("max_blocks") or MAX_BLOCKS), MAX_BLOCKS))
 
     pairs = ctl.pairwise(genome=genome)
@@ -1214,8 +1267,8 @@ def lis_tools() -> list:
             "the genera. taxon: its data types. taxon and type: its collections, with "
             "synopsis, genotype, expression unit and publication DOI. query matches "
             "collection ids, across the whole catalog unless taxon or type narrow it. "
-            "Ids end in an arbitrary 4-character key (Wm82.gnm4.ann1.T8TQ): take them "
-            "from here.",
+            "Ids end in an arbitrary 4-character key (<strain>.gnmN.annN.<key>): take "
+            "them from here.",
             {"type": "object",
              "properties": {
                  "taxon": {"type": "string",
@@ -1272,7 +1325,8 @@ def lis_tools() -> list:
             {"type": "object",
              "properties": {
                  "genome": {"type": "string",
-                            "description": "Assembly, e.g. 'glyma.Wm82.gnm2'."},
+                            "description": "Assembly, <abbrev>.<strain>.gnmN; or a species, "
+                                           "which lists its assemblies that have synteny."},
                  "gene": {"type": "string",
                           "description": "Gene ID; its assembly is used."},
                  "partner": {"type": "string",

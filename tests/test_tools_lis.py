@@ -276,6 +276,12 @@ def test_find_miss_on_a_gene_id_says_what_resolves_one(catalog):
     assert "names a taxon" not in out
 
 
+def test_find_miss_on_a_gene_name_points_to_the_name_tool(catalog):
+    out = _find(query="Dt1")
+    assert "reads as a gene name" in out and "mine_gene_symbol" in out
+    assert "reads as a gene name" not in _find(query="vulgaris")
+
+
 def test_find_unknown_type_lists_the_real_ones(catalog):
     out = _find(taxon="Glycine max", type="nonesuch")
     assert "no collections" in out and "annotations" in out
@@ -621,6 +627,51 @@ def test_synteny_finds_pairs_stored_under_the_other_genome(catalog):
     assert "1 partner(s)" in out
     assert "glyma.Wm82.gnm2" in out
     assert "stored under the partner's collection" in out
+
+
+@pytest.fixture
+def with_medicago(catalog, tmp_path, monkeypatch):
+    """The test catalog plus one Medicago collection, so the species is known to the
+    catalog while all its synteny stays filed under a soybean collection, as in LIS."""
+    doc = json.loads(json.dumps(CATALOG))
+    doc["collections"].append({
+        "path": "Medicago/truncatula/genomes/A17_HM341.gnm4.YTTR",
+        "id": "A17_HM341.gnm4.YTTR", "type": "genomes", "genus": "Medicago",
+        "species": "truncatula", "base_url": f"{DS}/Medicago/truncatula/genomes/A17_HM341.gnm4.YTTR",
+        "index_status": "known", "scientific_name_abbrev": "medtr", "files": []})
+    doc.setdefault("taxa", {})["Medicago/truncatula"] = {
+        "abbrev": "medtr", "commonName": "barrel medic", "genus": "Medicago",
+        "species": "truncatula"}
+    path = tmp_path / "medicago.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    monkeypatch.setattr(C, "CATALOG_PATH", str(path))
+    C.reset()
+    yield
+    C.reset()
+
+
+def test_synteny_for_a_species_lists_its_assemblies_with_synteny(with_medicago):
+    """A species owns no synteny collection when its pairs are filed under the partner's;
+    asked by name, it must list them, not report a gap in the store."""
+    for spec in ("Medicago truncatula", "medtr", "barrel medic"):
+        out = L._synteny({"genome": spec})
+        assert "is a taxon, Medicago truncatula" in out, spec
+        assert "medtr.A17_HM341.gnm4: 1 partner(s)" in out
+        assert "gap in the store" not in out
+    out = L._synteny({"genome": "Glycine"})
+    assert "is a taxon, Glycine" in out and "glyma.Wm82.gnm2: 3 partner(s)" in out
+
+
+def test_synteny_for_a_species_with_one_assembly_goes_on_to_the_blocks(with_medicago):
+    out = L._synteny({"genome": "Medicago truncatula", "partner": "glyma.Wm82.gnm2"})
+    assert "is a taxon" not in out and "medtr.A17_HM341.gnm4 x glyma.Wm82.gnm2" in out
+
+
+def test_synteny_never_claims_absence_for_input_it_did_not_understand(catalog):
+    out = L._synteny({"genome": "not a genome"})
+    assert out.startswith("error:") and "gap in the store" not in out
+    out = L._synteny({"genome": "zzzzz.X1.gnm1"})
+    assert "names no species in the catalog" in out and "gap in the store" not in out
 
 
 def test_synteny_surfaces_self_comparisons_with_their_epoch(catalog):

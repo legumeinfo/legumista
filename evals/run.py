@@ -10,6 +10,13 @@ Usage:
     ANTHROPIC_API_KEY=... python -m evals.run --model <model-id> \\
         --catalog /path/to/catalog.json --repeats 3 --out runs/$(date +%F).jsonl
     python -m evals.score --run runs/<date>.jsonl [--baseline runs/<older>.jsonl]
+
+Any OpenAI-compatible server (llama.cpp, vLLM, ...) instead of the Anthropic API:
+    python -m evals.run --api openai --base-url http://<host>:8080/v1 --model default \\
+        --extra-body '{"temperature": 1.0, "top_p": 0.95}' --max-tokens 32000 \\
+        --reset-llama-slots --catalog ... --out runs/<name>.jsonl
+The judge then runs on the same server, with thinking off and temperature 0, unless
+--judge-base-url names another; a model judging its own answers is a weaker check.
 """
 import argparse
 import asyncio
@@ -99,14 +106,14 @@ def to_anthropic_tools(mcp_tools) -> list:
             for t in mcp_tools]
 
 
-async def run_case(ai, mcp, tools, system, case, model, max_turns=25):
+async def run_case(ai, mcp, tools, system, case, model, max_turns=25, max_tokens=4096):
     """One question, answered with tools. Returns the record score.py reads."""
     record = {"id": case["id"], "tool_calls": [], "tool_texts": [],
               "usage": {"input_tokens": 0, "output_tokens": 0}, "answer": ""}
     messages = [{"role": "user", "content": case["question"]}]
     with blocked_hosts((case.get("inject") or {}).get("block_hosts")):
         for _turn in range(max_turns):
-            resp = await ai.messages.create(model=model, max_tokens=4096, system=system,
+            resp = await ai.messages.create(model=model, max_tokens=max_tokens, system=system,
                                             tools=tools, messages=messages)
             record["usage"]["input_tokens"] += resp.usage.input_tokens
             record["usage"]["output_tokens"] += resp.usage.output_tokens
@@ -143,7 +150,20 @@ async def judge(ai, model, case, answer) -> dict:
     return json.loads(text[start:end + 1])
 
 
-async def run_all(args, ai=None) -> list:
+def openai_clients(args):
+    """(model client, judge client) for --api openai."""
+    from evals.openai_compat import OpenAICompatClient
+    key = os.environ.get(args.api_key_env, "") if args.api_key_env else ""
+    ai = OpenAICompatClient(args.base_url, key, json.loads(args.extra_body or "{}"),
+                            reset_slots=args.reset_llama_slots)
+    judge_extra = json.loads(args.judge_extra_body or "{}")
+    judge_ai = OpenAICompatClient(args.judge_base_url or args.base_url, key, judge_extra)
+    return ai, judge_ai
+
+
+async def run_all(args, ai=None, judge_ai=None, on_record=None, done=frozenset()) -> list:
+    """Every case x repeat not in `done` ((case id, repeat) pairs already recorded);
+    `on_record(record)` is called as each one finishes, so a crash loses one case at most."""
     from fastmcp import Client
     from legumista_agent.mcp_server import build_server
     if args.catalog:
@@ -151,21 +171,31 @@ async def run_all(args, ai=None) -> list:
     cases = load_cases(args.cases)
     if args.only:
         cases = {k: v for k, v in cases.items() if k in set(args.only.split(","))}
+    if ai is None and getattr(args, "api", "anthropic") == "openai":
+        ai, judge_ai = openai_clients(args)
     if ai is None:
         from anthropic import AsyncAnthropic  # evals-only dependency
         ai = AsyncAnthropic()
+    judge_ai = judge_ai or ai
     server = build_server()
     records = []
     async with Client(server) as mcp:
         tools = to_anthropic_tools(await mcp.list_tools())
         for case in cases.values():
             for repeat in range(args.repeats):
+                if (case["id"], repeat) in done:
+                    continue
                 reset_process_caches()
-                record = await run_case(ai, mcp, tools, server.instructions, case, args.model)
+                if hasattr(ai, "reset"):
+                    ai.reset()
+                record = await run_case(ai, mcp, tools, server.instructions, case, args.model,
+                                        max_tokens=getattr(args, "max_tokens", 4096))
                 record["repeat"] = repeat
-                record["judge"] = await judge(ai, args.judge_model or args.model, case,
+                record["judge"] = await judge(judge_ai, args.judge_model or args.model, case,
                                               record["answer"])
                 records.append(record)
+                if on_record is not None:
+                    on_record(record)
                 print(f"{case['id']} #{repeat}: {len(record['tool_calls'])} call(s), "
                       f"judge={record['judge']}", file=sys.stderr)
     return records
@@ -182,13 +212,45 @@ def main(argv=None) -> int:
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--only", help="comma-separated case ids")
     parser.add_argument("--out", required=True)
+    parser.add_argument("--resume", action="store_true",
+                        help="keep --out's records and run only the case/repeat pairs it "
+                             "lacks (each record is written as it finishes)")
+    parser.add_argument("--api", choices=("anthropic", "openai"), default="anthropic",
+                        help="'openai': any OpenAI-compatible chat-completions server")
+    parser.add_argument("--base-url", help="with --api openai: the server's /v1 URL")
+    parser.add_argument("--api-key-env", help="environment variable holding its key, if any")
+    parser.add_argument("--extra-body", help="JSON merged into every model request "
+                                             "(sampling, chat_template_kwargs)")
+    parser.add_argument("--judge-base-url", help="with --api openai: the judge's server "
+                                                 "(default: --base-url)")
+    parser.add_argument("--judge-extra-body",
+                        default='{"chat_template_kwargs": {"enable_thinking": false}}',
+                        help="JSON merged into every judge request")
+    parser.add_argument("--max-tokens", type=int, default=4096,
+                        help="output limit per model turn (reasoning models need more)")
+    parser.add_argument("--reset-llama-slots", action="store_true",
+                        help="erase every llama.cpp KV slot before each case")
     args = parser.parse_args(argv)
-    records = asyncio.run(run_all(args))
+    if args.api == "openai" and not args.base_url:
+        parser.error("--api openai needs --base-url")
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-    with open(args.out, "w", encoding="utf-8") as handle:
-        for record in records:
+    done = set()
+    if args.resume and os.path.exists(args.out):
+        with open(args.out, encoding="utf-8") as handle:
+            for line in handle:
+                if line.strip():
+                    rec = json.loads(line)
+                    done.add((rec["id"], rec["repeat"]))
+    else:
+        open(args.out, "w", encoding="utf-8").close()
+
+    def write(record):
+        with open(args.out, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-    print(f"wrote {len(records)} record(s) to {args.out}", file=sys.stderr)
+
+    records = asyncio.run(run_all(args, on_record=write, done=done))
+    print(f"wrote {len(records)} record(s) to {args.out}"
+          + (f" ({len(done)} kept from before)" if done else ""), file=sys.stderr)
     return 0
 
 

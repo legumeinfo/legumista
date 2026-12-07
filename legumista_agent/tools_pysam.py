@@ -314,7 +314,7 @@ _SPAN_RE = re.compile(r"^([\d,]+)(?:-([\d,]+))?$")
 def _parse_region(region: str):
     region = (region or "").strip()
     if not region:
-        return None, None, None, "error: missing 'region' (e.g. 'glyma.Wm82.gnm4.Gm12:1000-2000')"
+        return None, None, None, "error: missing 'region' (<contig>:<start>-<end>, the contig as the file names it)"
     contig, sep, span = region.rpartition(":")
     if not sep:
         return region, None, None, None
@@ -837,7 +837,7 @@ def _dispatch(module_name: str, readset, allow_write: bool, args) -> str:
     argv = args.get("args")
     if not isinstance(argv, list) or not argv:
         return (f'error: pass "args" as a non-empty list, e.g. '
-                f'["view","-c","reads.bam","glyma.Wm82.gnm4.Gm12:1-1000"] for {module_name}.')
+                f'["view","-c","reads.bam","<contig>:<start>-<end>"] for {module_name}.')
     argv = [str(a) for a in argv]
     sub = argv[0].strip().lower().replace("-", "_")
     # Resolve the subcommand first (no side effects) so an unknown one reports clearly
@@ -1016,7 +1016,7 @@ def bio_tools(allow_write: bool = False) -> list:
             "comes back. Read subcommands work; anything that writes a file needs a "
             "server started with write access.",
             {"type": "object",
-             "properties": args_arr('["view","-c","reads.bam","glyma.Wm82.gnm4.Gm12:1-1000"]'),
+             "properties": args_arr('["view","-c","reads.bam","<contig>:<start>-<end>"]'),
              "required": ["args"]},
             lambda a: _dispatch("samtools", _SAM_READ, allow_write, a),
             read_only=not allow_write, writes=_mk_writes(_SAM_READ)),
@@ -1025,7 +1025,7 @@ def bio_tools(allow_write: bool = False) -> list:
             "Read subcommands work; anything that writes a file needs a server started "
             "with write access.",
             {"type": "object",
-             "properties": args_arr('["view","-H","-r","glyma.Wm82.gnm4.Gm12:1-1000",'
+             "properties": args_arr('["view","-H","-r","<contig>:<start>-<end>",'
                                     '"variants.vcf.gz"]'),
              "required": ["args"]},
             lambda a: _dispatch("bcftools", _BCF_READ, allow_write, a),

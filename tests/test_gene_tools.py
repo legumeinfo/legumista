@@ -898,3 +898,17 @@ def test_lis_gene_takes_one_gene_or_a_selector_not_both(world):
     out = L._gene({"gene": A, "genes": {"ids": [A]}})
     assert out.startswith("error:") and "not both" in out
     assert "'genes', a selector" in L._gene({})
+
+
+def test_a_gene_is_placed_on_its_strains_other_annotations(world):
+    """mine_gene_symbol finds a gene on one annotation (a synonym on gnm2, say); the same
+    gene on the strain's other annotations is reported, by lis_gene's own translation,
+    so 'found on gnm2' is never read as 'absent from gnm4'."""
+    from legumista_agent import tools_mine as M
+    found, notes = M._other_annotations("glyma.Wm82.gnm2.ann1.Glyma.12G040000")
+    assert (("Wm82.gnm4.ann1.T8TQ", f"{P4}.Glyma.12G040000", "same gene name") in found)
+    assert not any(ann.startswith("Wm82.gnm2.") for ann, _h, _r in found)
+    # an annotation already among the evidence is not repeated
+    found, _ = M._other_annotations("glyma.Wm82.gnm2.ann1.Glyma.12G040000",
+                                    skip_stems={"Wm82.gnm4.ann1"})
+    assert not any(ann == "Wm82.gnm4.ann1.T8TQ" for ann, _h, _r in found)

@@ -1,6 +1,7 @@
 """The evaluation harness's own code: the scorer, the case files, and the runner's tool
 loop driven by a scripted model. Offline like everything else — no model is called."""
 import asyncio
+import json
 import os
 import socket
 from types import SimpleNamespace
@@ -130,3 +131,73 @@ def test_the_runner_records_tool_errors_and_the_final_answer():
     assert record["usage"] == {"input_tokens": 200, "output_tokens": 40}
     tool_result = model.calls[1]["messages"][-1]["content"][0]
     assert tool_result["is_error"] is True and tool_result["tool_use_id"] == "tu1"
+
+
+def test_the_openai_adapter_round_trips_tool_calls_and_reasoning(monkeypatch):
+    """Anthropic-shaped turns in, chat-completions out, and the reply back as blocks;
+    reasoning is sent back with its turn, as agent clients do."""
+    import asyncio
+    from evals import openai_compat as O
+    sent = []
+
+    def fake_post(url, body, headers, timeout):
+        sent.append((url, body))
+        return {"choices": [{"finish_reason": "tool_calls", "message": {
+                    "reasoning_content": "think", "content": None,
+                    "tool_calls": [{"id": "c2", "type": "function", "function": {
+                        "name": "lis_find", "arguments": '{"query": "x"}'}}]}}],
+                "usage": {"prompt_tokens": 7, "completion_tokens": 3}}
+
+    monkeypatch.setattr(O, "_post", fake_post)
+    ai = O.OpenAICompatClient("http://h:8080/v1", extra_body={"top_p": 0.9})
+    earlier = [SimpleNamespace(type="thinking", thinking="plan"),
+               SimpleNamespace(type="tool_use", id="c1", name="lis_gene", input={"gene": "g"})]
+    messages = [{"role": "user", "content": "Q?"},
+                {"role": "assistant", "content": earlier},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1",
+                                              "content": "out", "is_error": False}]}]
+    tools = [{"name": "lis_find", "description": "d", "input_schema": {"type": "object"}}]
+    resp = asyncio.run(ai.messages.create(model="m", max_tokens=99, system="S",
+                                          tools=tools, messages=messages))
+    url, body = sent[0]
+    assert url == "http://h:8080/v1/chat/completions" and body["top_p"] == 0.9
+    assert [m["role"] for m in body["messages"]] == ["system", "user", "assistant", "tool"]
+    assert body["messages"][2]["reasoning_content"] == "plan"
+    assert body["messages"][2]["tool_calls"][0]["function"]["arguments"] == '{"gene": "g"}'
+    assert body["messages"][3] == {"role": "tool", "tool_call_id": "c1", "content": "out"}
+    assert body["tools"][0]["function"]["parameters"] == {"type": "object"}
+    assert resp.stop_reason == "tool_use" and resp.usage.input_tokens == 7
+    assert [b.type for b in resp.content] == ["thinking", "tool_use"]
+    assert resp.content[1].input == {"query": "x"}
+
+
+def test_records_are_written_as_they_finish_and_resume_skips_them(tmp_path, monkeypatch):
+    """A crash mid-run keeps every finished record, and --resume runs only the rest."""
+    import asyncio
+    calls = []
+
+    async def fake_run_all(args, ai=None, judge_ai=None, on_record=None, done=frozenset()):
+        out = []
+        for cid in ("a", "b"):
+            for repeat in range(args.repeats):
+                if (cid, repeat) in done:
+                    continue
+                calls.append((cid, repeat))
+                rec = {"id": cid, "repeat": repeat, "answer": "x"}
+                out.append(rec)
+                on_record(rec)
+                if cid == "b" and repeat == 0 and not done:
+                    raise RuntimeError("server went away")
+        return out
+
+    monkeypatch.setattr(R, "run_all", fake_run_all)
+    out = tmp_path / "run.jsonl"
+    try:
+        R.main(["--model", "m", "--repeats", "2", "--out", str(out)])
+    except RuntimeError:
+        pass
+    assert [json.loads(l)["id"] for l in out.read_text().splitlines()] == ["a", "a", "b"]
+    calls.clear()
+    R.main(["--model", "m", "--repeats", "2", "--out", str(out), "--resume"])
+    assert calls == [("b", 1)]
+    assert len(out.read_text().splitlines()) == 4

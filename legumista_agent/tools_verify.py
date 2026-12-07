@@ -18,7 +18,12 @@ from .results import fail
 from .tool import Tool
 from .tools_native import _cap, _cli_raw
 
-_DOI_RE = re.compile(r"\b10\.\d{4,9}/[^\s\"'<>]+")
+# DOIs in prose: Crossref's recommended pattern ("DOIs and matching regular expressions",
+# 2015-08-11), which matched 74.4M of the 74.9M Crossref DOIs then. The DOI Handbook lets a
+# suffix hold almost any printable character, so no pattern can tell where a DOI written in
+# prose ends; this one stops at the quotes, backticks, asterisks and brackets that writing
+# (Markdown included) puts round it. A DOI outside it can still be checked through `dois`.
+_DOI_RE = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Z0-9]+", re.IGNORECASE)
 _GENE_RE = re.compile(r"\b[a-z]{4,6}\.[A-Za-z0-9_-]+\.gnm\d+\.ann\d+\.[A-Za-z0-9_.-]+")
 # Genome and annotation IDs end in a 4-character key. `annN`, `expr` and `metN` are parts
 # of longer IDs (annotation, expression, methylation), so they are never taken as a key.
@@ -35,6 +40,20 @@ _TRAILING = ".,;:)]}"
 MAX_IDS = 40
 
 
+def _trim_doi(doi):
+    """A DOI as matched in prose, without the sentence punctuation after it, or a ')' that
+    closes a parenthesis opened before it ("(see 10.1000/xyz)."). Balanced parentheses
+    inside a DOI (10.1016/S0014-5793(01)03313-0) stay."""
+    while doi:
+        if doi[-1] in ".,;:":
+            doi = doi[:-1]
+        elif doi[-1] == ")" and doi.count(")") > doi.count("("):
+            doi = doi[:-1]
+        else:
+            break
+    return doi
+
+
 def extract_ids(text: str, known_collections=None) -> dict:
     """{'dois': [...], 'genes': [...], 'collections': [...], 'assemblies': [...]}, in
     first-seen order, de-duplicated. Gene IDs are removed before collection matching,
@@ -47,7 +66,7 @@ def extract_ids(text: str, known_collections=None) -> dict:
     `known_collections` (the loaded catalog), including when it is embedded in a file name.
     To check an unknown ID of another shape, pass it explicitly."""
     text = text or ""
-    dois = _ordered(d.rstrip(_TRAILING).lower() for d in _DOI_RE.findall(text))
+    dois = _ordered(_trim_doi(d).lower() for d in _DOI_RE.findall(text))
 
     def is_file(token):
         return bool(_FILE_SUFFIX_RE.search(token.rstrip(_TRAILING)))
@@ -257,11 +276,11 @@ def verify_tools() -> list:
             "genes": {"type": "array", "items": {"type": "string"},
                       "description": "Fully qualified LIS gene IDs."},
             "collections": {"type": "array", "items": {"type": "string"},
-                            "description": "LIS collection IDs, e.g. "
-                                           "'Wm82.gnm4.ann1.T8TQ'."},
+                            "description": "LIS collection IDs as lis_find prints "
+                                           "them (<strain>.gnmN.annN.<key>)."},
             "assemblies": {"type": "array", "items": {"type": "string"},
-                           "description": "NCBI assembly accessions, e.g. "
-                                          "'GCF_000004515.6'."},
+                           "description": "NCBI assembly accessions, "
+                                          "GCA_<digits>.<version> or GCF_<digits>.<version>."},
             "citations": {"type": "array",
                           "description": "Claimed citations as {doi, title}; a title "
                                          "that does not match the DOI's registered "

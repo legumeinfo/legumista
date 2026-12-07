@@ -820,9 +820,9 @@ def _merged_result(key, compute):
 
 
 def _execute(args, title, view, constraints, sort=None, assembly_col=1,
-             subject_key="gene", subject_hint="a gene identifier such as 'Glyma.11G089400'",
+             subject_key="gene", subject_hint="a gene ID, bare or <abbrev>.<strain>.gnmN.annN.<name>",
              require_taxon=False, footer=None, on_empty=None, genus_hint="", holds=None,
-             **_ignored):
+             sink=None, **_ignored):
     """Run one PathQuery against every mine that covers its subject (_plan), fetch each
     mine's whole result (_fetch_all), merge them (_merge), and render one page of the
     merged list with each mine's total, the overlap and a per-annotation breakdown.
@@ -877,6 +877,8 @@ def _execute(args, title, view, constraints, sort=None, assembly_col=1,
                 "return it. The fetch carries on here: make the same call again to get the "
                 "result. This is not an empty result and not an error.")
     fetched, items = result
+    if sink is not None:          # the merged rows, for a caller that summarizes them
+        sink.extend(list(row) for row, _held in items)
     return _reply(args, title, subject, fetched, items, assembly_col=assembly_col,
                   footer=footer, on_empty=on_empty, head_extra=skipped)
 
@@ -1044,24 +1046,30 @@ def _abbrev_for_taxon(ctl, taxon: str) -> str:
     return str(meta.get("abbrev") or "")
 
 
-def _catalog_symbol(args) -> str:
-    """Curated symbol -> gene from the resident catalog, or "" on a miss.
-
-    Checked BEFORE the mine because it is instant, offline, and has no ID-namespace
-    problem: it stores the fully-qualified gene id, whereas the mine answer still has to
-    be disambiguated across assemblies. The mine keeps the fall-through because its
-    curation is broader (344 symbols here) and it carries every publication, not one DOI.
-    """
+def _catalog_hits(args, symbol):
+    """The catalog's curated records for a symbol, scoped by taxon; [] on a miss."""
     ctl = tools_catalog.controller()
-    if ctl is None:
-        return ""
-    symbol = (args.get("symbol") or "").strip()
+    if ctl is None or not symbol:
+        return []
     taxon = (args.get("taxon") or args.get("genus") or "").strip()
     try:
-        hits = ctl.resolve_symbol(symbol, _abbrev_for_taxon(ctl, taxon))
+        return ctl.resolve_symbol(symbol, _abbrev_for_taxon(ctl, taxon)) or []
     except Exception:  # noqa: BLE001 - a catalog miss must never sink the mine query
-        return ""
-    if not hits:
+        return []
+
+
+def _catalog_symbol(args, hits=None) -> str:
+    """Curated symbol -> gene from the resident catalog, or "" on a miss.
+
+    Instant, offline, and free of the ID-namespace problem: it stores the
+    fully-qualified gene id, whereas a mine answer still has to be placed on an
+    assembly. The mines answer too, since their curation is broader (344 symbols here)
+    and they carry every publication, not one DOI."""
+    ctl = tools_catalog.controller()
+    symbol = (args.get("symbol") or "").strip()
+    if hits is None:
+        hits = _catalog_hits(args, symbol)
+    if ctl is None or not hits:
         return ""
     lines = [f"Gene symbol — {symbol} [source: curated LIS catalog, NOT a mine query]",
              f"{len(hits)} curated record(s)  {tools_catalog.catalog_stamp(ctl)}",
@@ -1082,17 +1090,35 @@ def _empty_hook(seen, title):
     return hook
 
 
-def _symbol_records(args, name):
-    """The catalog's curated symbols and every mine's symbol records, for one name:
-    (text, found, failures)."""
-    seen = {"empty": False}
+def _unsettled(text):
+    """A route's reply that did not settle the question: an error, a failed or
+    incomplete mine, or a fetch still running."""
+    return (text.startswith("error") or "FAILED" in text or "INCOMPLETE" in text
+            or "STILL FETCHING" in text)
+
+
+def _row_gene(row, preferred):
+    """The gene a result row is about: its `preferred` column when that holds an ID,
+    else the first cell that reads as a gene ID; "" if none does."""
+    if len(row) > preferred and row[preferred] and _QUALIFIED.match(str(row[preferred])):
+        return str(row[preferred])
+    for cell in row:
+        if isinstance(cell, str) and (_QUALIFIED.match(cell) or re.search(r"\d[gG]\d{3,}", cell)):
+            return cell
+    return str(row[preferred]) if len(row) > preferred and row[preferred] else ""
+
+
+def _symbol_records(args, name, via=""):
+    """The catalog's curated symbols and every mine's symbol records for one name:
+    (text, matches, failures), each match (gene id, evidence)."""
     args = {**args, "symbol": name}
-    curated = _catalog_symbol(args)
+    hits = _catalog_hits(args, name)
+    curated = _catalog_symbol(args, hits)
     hint = ""
-    if curated:
-        genera = {_gene_genus(line.split(" | ")[1].strip())
-                  for line in curated.splitlines()[3:] if line.count(" | ") >= 3}
+    if hits:
+        genera = {_gene_genus(str(h.get("gene") or "")) for h in hits}
         hint = genera.pop() if len(genera) == 1 else ""
+    rows = []
     mined = _execute(
         args, "Gene symbol",
         ["GeneFunction.symbol", "GeneFunction.symbolLong",
@@ -1101,38 +1127,32 @@ def _symbol_records(args, name):
         [("GeneFunction.symbol", "=", name)],
         assembly_col=None, subject_key="symbol",
         subject_hint="a gene symbol or other gene name", genus_hint=hint,
-        on_empty=_empty_hook(seen, "Gene symbol"))
+        on_empty=_empty_hook({}, "Gene symbol"), sink=rows)
     failures = [f"symbol records for {name!r}: {mined}"] if _unsettled(mined) else []
-    if curated:
-        return _cap(curated + "\n\n" + mined), True, failures
-    return mined, not seen["empty"] and not _no_answer(mined), failures
+    matches = [(str(h["gene"]), f"curated symbol {name!r}"
+                + (" with DOI" if h.get("doi") else "") + via) for h in hits if h.get("gene")]
+    matches += [(_row_gene(r, 3) or "(gene not stated)",
+                 f"mine symbol record {str((r[0] if r else '') or name)!r}{via}")
+                for r in rows]
+    text = _cap(curated + "\n\n" + mined) if curated else mined
+    return text, matches, failures
 
 
-def _identifier_lookup(args, name):
+def _identifier_lookup(args, name, genus_hint=""):
     """The mines' LOOKUP for one name, which matches gene IDs, names and synonyms the
-    way a mine's list upload does: (text, found, failures). Locus names often live only
-    here, as a synonym of one assembly's gene."""
-    seen = {"empty": False}
+    way a mine's list upload does: (text, matches, failures). Locus names often live
+    only here, as a synonym of one assembly's gene."""
+    rows = []
     looked = _execute(
         {**args, "gene": name}, "Genes by identifier lookup",
         ["Gene.name", "Gene.assemblyVersion", "Gene.annotationVersion",
          "Gene.primaryIdentifier", "Gene.description"],
-        [("Gene", "LOOKUP", name)], assembly_col=1,
-        on_empty=_empty_hook(seen, "Identifier lookup"))
+        [("Gene", "LOOKUP", name)], assembly_col=1, genus_hint=genus_hint,
+        on_empty=_empty_hook({}, "Identifier lookup"), sink=rows)
     failures = [f"identifier lookup for {name!r}: {looked}"] if _unsettled(looked) else []
-    return looked, not seen["empty"] and not _no_answer(looked), failures
-
-
-def _unsettled(text):
-    """A route's reply that did not settle the question: an error, a failed or
-    incomplete mine, or a fetch still running."""
-    return (text.startswith("error") or "FAILED" in text or "INCOMPLETE" in text
-            or "STILL FETCHING" in text)
-
-
-def _no_answer(text):
-    """A reply with no rows to show: every mine failed, or the fetch is still running."""
-    return text.startswith("error") or "STILL FETCHING" in text
+    matches = [(_row_gene(r, 3) or "(gene not stated)", f"identifier lookup {name!r}")
+               for r in rows]
+    return looked, matches, failures
 
 
 def _symbol_prefix(taxon):
@@ -1144,53 +1164,168 @@ def _symbol_prefix(taxon):
     return genus[0].upper() + species[0].lower(), label
 
 
+def _gene_key(gene_id):
+    """(bare name, 'Wm82.gnm4.ann1') for a fully qualified gene ID."""
+    m = _QUALIFIED.match(gene_id)
+    if not m:
+        return gene_id, ""
+    return m.group("name"), m.group("stem")
+
+
+OTHER_ANNOTATIONS_GENES = 5     # candidate genes placed on their strain's other annotations
+
+
+def _same_strain_annotations(gene_id):
+    """(source annotation, [other annotations of the same strain]) for a fully qualified
+    gene ID: 'glyma.Wm82.gnm2.ann1.X' -> Wm82.gnm2.ann1.RVB6 and the other Wm82.gnmN.annN
+    collections. ([], ...) when the catalog cannot place it."""
+    ctl = tools_catalog.controller()
+    m = _QUALIFIED.match(gene_id or "")
+    if ctl is None or not m:
+        return None, []
+    abbrev, stem = m.group("abbrev"), m.group("stem")
+    src = tools_catalog.match_collections(ctl, f"{abbrev}.{stem}")[0]
+    if len(src) != 1 or src[0].get("type") != "annotations":
+        return None, []
+    strain = stem.split(".gnm")[0]
+    pattern = re.compile(re.escape(strain) + r"\.gnm\d+\.ann[\d_]+\.[A-Za-z0-9]+$")
+    others = [c for c in ctl.collections
+              if c.get("type") == "annotations" and c["id"] != src[0]["id"]
+              and pattern.match(c["id"]) and tools_catalog.collection_abbrev(ctl, c) == abbrev]
+    return src[0], sorted(others, key=lambda c: c["id"])
+
+
+def _other_annotations(gene_id, skip_stems=()):
+    """The same gene on its strain's other annotations, by lis_gene's own translation (the
+    same name, or the synonym files): ([(annotation id, gene id, route)], [notes])."""
+    from . import genes as G        # lazy: genes reaches the Data Store
+    source, targets = _same_strain_annotations(gene_id)
+    found, notes = [], []
+    for target in targets:
+        if any(target["id"].startswith(stem + ".") for stem in skip_stems):
+            continue
+        try:
+            sel = G.resolve({"ids": [gene_id], "collection": source["id"],
+                             "translate_to": target["id"]})
+        except Exception as e:  # noqa: BLE001 - reported, never taken as absence
+            notes.append(f"{target['id']}: not checked ({type(e).__name__})")
+            continue
+        if sel.error:
+            notes.append(f"{target['id']}: not checked ({sel.error[:80]})")
+            continue
+        for _src, hit, route in sel.mapping:
+            if hit:
+                found.append((target["id"], hit, route))
+        if sel.incomplete:
+            notes.append(f"{target['id']}: not every route could be checked")
+    return found, notes
+
+
+def _evidence_summary(symbol, label, routes):
+    """The first lines of a reply: each gene any route found, what found it, on which
+    assembly, and how many routes it came from. Routes that disagree show as separate
+    genes; a gene no symbol record names is marked as such."""
+    genes = OrderedDict()
+    for _title, _text, matches in routes:
+        for gene_id, evidence in matches:
+            name, stem = _gene_key(gene_id)
+            entry = genes.setdefault(name, OrderedDict())
+            entry.setdefault(evidence, set()).add(stem)
+    found = [title for title, _t, matches in routes if matches]
+    scope = f" in {label}" if label else ""
+    lines = [f"{symbol!r}{scope}: {len(genes)} gene(s), found by {len(found)} of "
+             f"{len(routes)} route(s)."]
+
+    def rank(item):
+        evidence = item[1]
+        return (-any(e.startswith(("curated", "mine symbol")) for e in evidence),
+                -len(evidence))
+
+    full_ids = {}
+    for _title, _text, matches in routes:
+        for gene_id, _evidence in matches:
+            full_ids.setdefault(_gene_key(gene_id)[0], gene_id)
+    translated = 0
+    for name, evidence in sorted(genes.items(), key=rank):
+        kinds = ("curated", "mine symbol", "identifier lookup")
+        ordered = sorted(evidence.items(),
+                         key=lambda kv: next((i for i, k in enumerate(kinds)
+                                              if kv[0].startswith(k)), len(kinds)))
+        parts = [f"{e} ({', '.join(sorted(x for x in stems if x)) or 'assembly not stated'})"
+                 for e, stems in ordered]
+        line = f"  {name}: " + "; ".join(parts)
+        if not any(e.startswith(("curated", "mine symbol")) for e in evidence):
+            line += ". No curated or mine symbol record names this gene"
+        lines.append(line)
+        # A match on one annotation says nothing about the others; place the gene on its
+        # strain's other annotations, so 'only on gnm2' is never read as 'not on gnm4'.
+        if translated < OTHER_ANNOTATIONS_GENES and full_ids.get(name):
+            translated += 1
+            stems = {x for stems in evidence.values() for x in stems if x}
+            found, notes = _other_annotations(full_ids[name], skip_stems=stems)
+            if found:
+                lines.append("    the same gene on its strain's other annotations: " + "; ".join(
+                    f"{_gene_key(hit)[1] or ann} {_gene_key(hit)[0]} ({route})"
+                    for ann, hit, route in found))
+            if notes:
+                lines.append("    " + "; ".join(notes))
+    lines.append("Routes: " + "; ".join(
+        f"{title}: {len({_gene_key(g)[0] for g, _e in matches})} gene(s)"
+        for title, _t, matches in routes) + ".")
+    return "\n".join(lines)
+
+
+_ROUTE_NOTES = {"identifier lookup": " (gene IDs, names and synonyms, as a mine's list "
+                                     "upload matches them; a synonym is not a curated "
+                                     "assignment)"}
+
+
 def _gene_symbol(args) -> str:
     """Resolve a gene name to its gene ID(s).
 
-    The catalog's curated symbols answer first, offline and fully qualified; the mines
-    answer too, since their curation is broader and they carry every publication, not one
-    DOI. `=` is case-insensitive in InterMine (GmNARK / gmnark / GMNARK all match). One row
-    per publication, because the DOIs are the point: they hand the literature tools a
-    citation for the functional claim.
-
-    A name no symbol record holds goes on to two fallbacks, both run and both reported:
-    the mines' identifier lookup (synonyms, which is how a mine's list upload resolves a
-    locus name) and, for a species, the name with that species' symbol prefix (LIS
-    symbols carry one). A miss says every route it checked."""
+    Every route runs every time, and the reply opens with the evidence: each gene found,
+    which routes found it and on which assembly. The routes:
+    - symbol records: the catalog's curated symbols (offline, fully qualified, with a
+      DOI) and every mine's GeneFunction.symbol (`=` is case-insensitive in InterMine;
+      one row per publication, since the DOIs hand the literature tools a citation);
+    - the mines' identifier LOOKUP: gene IDs, names and synonyms, as a mine's list
+      upload resolves a name; locus names often live only here, as a synonym of one
+      assembly's gene, and a synonym is not a curated assignment;
+    - for a species, the symbol records for the name with that species' symbol prefix
+      (LIS symbols carry one: 'Dt1' is curated as 'GmDt1').
+    Showing them side by side lets a reader weigh a lone synonym against a curated
+    symbol, and see when routes disagree. A miss says every route it checked."""
     symbol = (args.get("symbol") or "").strip()
     if not symbol:
         return "error: missing 'symbol' — a gene symbol or other gene name."
-    text, found, failures = _symbol_records(args, symbol)
-    if found:
-        return text
-    sections = []
-    looked, looked_found, more = _identifier_lookup(args, symbol)
-    failures += more
-    if looked_found:
-        sections.append(f"The mines' identifier lookup for {symbol!r} (gene IDs, names and "
-                        "synonyms: what a mine's list upload matches). A synonym can belong "
-                        "to one assembly's copy of a gene only; the Assembly column says "
-                        "which.\n" + looked)
+    routes, failures = [], []
+    text, matches, fail = _symbol_records(args, symbol)
+    routes.append((f"symbol records for {symbol!r}", text, matches))
+    failures += fail
+    genera = {_gene_genus(g) for g, _e in matches} - {""}
+    text, matches, fail = _identifier_lookup(
+        args, symbol, genus_hint=genera.pop() if len(genera) == 1 else "")
+    routes.append((f"identifier lookup for {symbol!r}", text, matches))
+    failures += fail
     prefix, label = _symbol_prefix(args.get("taxon") or "")
+    tried = ""
     if prefix and not symbol.lower().startswith(prefix.lower()):
         alt = prefix + symbol
-        alt_text, alt_found, more = _symbol_records(args, alt)
-        failures += more
-        if alt_found:
-            sections.append(f"With {label}'s symbol prefix, {alt!r}, as a symbol:\n"
-                            + alt_text)
+        text, matches, fail = _symbol_records(args, alt, via=", via the species prefix")
+        routes.append((f"symbol records for {alt!r}", text, matches))
+        failures += fail
         tried = f"; and the symbol records for {alt!r}, with {label}'s symbol prefix"
     elif not prefix:
         tried = ("; the species symbol prefix ('Ca' for Cicer arietinum) was not tried: "
                  "it needs a species taxon")
-    else:
-        tried = ""
     tail = ("\n\nNot every check completed:\n" + "\n".join(failures)) if failures else ""
-    if sections:
-        lead = (f"No curated or mine symbol record is named {symbol!r}"
-                + (" (some checks did not complete; see the end)" if failures else "")
-                + ". Other routes found:")
-        return _cap("\n\n".join([lead] + sections) + tail)
+    if any(matches for _t, _x, matches in routes):
+        summary = _evidence_summary(symbol, label, routes)
+        if failures:
+            summary += " Some checks did not complete (see the end)."
+        details = [f"--- {title}{_ROUTE_NOTES.get(title.split(' for ')[0], '')}:\n{text}"
+                   for title, text, _m in routes]
+        return _cap("\n\n".join([summary] + details) + tail)
     scope = f" in {label}" if label else ""
     out = (f"No gene named {symbol!r}{scope}. Checked: curated LIS symbols; the mines' "
            "symbol records (GeneFunction.symbol); the mines' identifier lookup (gene IDs, "
@@ -1243,7 +1378,7 @@ def _gene_family_members(args) -> str:
              + (f" in {scope}" if scope else ""))
     if not family:
         if not gene:
-            return ("error: provide 'gene' (e.g. 'Glyma.11G089400') or 'family' "
+            return ("error: provide 'gene' (a gene ID, bare or fully qualified) or 'family' "
                     "(a legume.fam3 or legfed_v1_0 id, as mine_gene_families prints it).")
         explicit = (args.get("mine") or "").strip()
         candidates = [explicit] if explicit else [MINE] + [
@@ -1322,16 +1457,40 @@ _SEARCH_CAVEAT = (
 _SEARCH_MIN = 3
 
 
-def _whole_word_note(rows, query, col):
-    """Count rows where `query` occurs only inside a longer word. CONTAINS matches
-    substrings, so 'CHS' finds 'Roseibium sp. TrichSKD4'."""
+def _partial_rows(rows, query, col):
+    """Rows whose description holds `query` only as part of a longer word."""
     word = re.compile(r"(?<![A-Za-z0-9])" + re.escape(query) + r"(?![A-Za-z0-9])", re.I)
-    partial = [r for r in rows if len(r) > col and r[col] and not word.search(str(r[col]))]
+    return [r for r in rows if len(r) > col and r[col] and not word.search(str(r[col]))]
+
+
+PART_WORDS_SHOWN = 8
+
+
+def _containing_words(text, query):
+    """The longer words `query` occurs inside, as the text writes them ('CDT1' for 'Dt1')."""
+    return [m.group(0) for m in re.finditer(
+        r"[A-Za-z0-9]*" + re.escape(query) + r"[A-Za-z0-9]*", text, re.I)
+        if len(m.group(0)) > len(query)]
+
+
+def _whole_word_note(rows, query, col):
+    """Rows where `query` occurs only as part of a longer word: CONTAINS matches
+    substrings, so 'CHS' finds 'Roseibium sp. TrichSKD4'. The note names the longer words
+    themselves, with how many rows each is in, and passes no verdict: only the word can
+    show whether it is the thing sought ('Dt1' is inside both 'GmDt1', the same gene,
+    and 'CDT1', another; 'SNAP' starts 'SNAP18'; 'transferase' ends 'methyltransferase')."""
+    partial = _partial_rows(rows, query, col)
     if not partial:
         return ""
-    return (f"{len(partial)} of the {len(rows):,} rows contain {query!r} only inside a "
-            f"longer word (e.g. {str(partial[0][0])}: {str(partial[0][col])[:80]!r}) — "
-            "they do not match the term. Prefer full product names.")
+    words = Counter()
+    for row in partial:
+        for word in dict.fromkeys(_containing_words(str(row[col]), query)):
+            words[word] += 1
+    shown = words.most_common(PART_WORDS_SHOWN)
+    listed = ", ".join(f"{w} ({n:,})" for w, n in shown)
+    more = f", and {len(words) - len(shown):,} other word(s)" if len(words) > len(shown) else ""
+    return (f"{query!r} occurs only as part of longer words in {len(partial):,} of the "
+            f"{len(rows):,} rows: {listed}{more}.")
 
 
 def _gene_search(args) -> str:
@@ -1373,6 +1532,7 @@ def _gene_search(args) -> str:
                 + (", or search='families'" if kind == "genes" else "") + ".")
 
     def footer(rows):
+        seen["no_whole_word"] = bool(rows) and len(_partial_rows(rows, query, col)) == len(rows)
         return "\n".join(x for x in (_whole_word_note(rows, query, col), _SEARCH_CAVEAT,
                                       nxt) if x)
 
@@ -1380,19 +1540,21 @@ def _gene_search(args) -> str:
                    assembly_col=None, subject_key="query",
                    subject_hint="description text: a product name",
                    footer=footer, on_empty=empty)
-    # Agents search descriptions for gene names ('TFL1'), which descriptions rarely carry.
-    # A name-like query that finds nothing is also tried as a name, and said so.
-    if seen["empty"] and kind == "genes" and _NAME_LIKE.fullmatch(query):
-        named = _gene_symbol({**{k: args[k] for k in ("taxon", "mine") if args.get(k)},
-                              "symbol": query})
-        if not named.startswith(("No gene named", "error")):
-            out = _cap(out + f"\n\n{query!r} also resolves as a gene name "
-                       "(mine_gene_symbol's routes):\n" + named)
+    # Agents search descriptions for gene names ('TFL1'), which descriptions rarely
+    # carry. A name-like query that no description holds as a whole word gets one line
+    # naming the tool that resolves names. It says nothing about the rows (part-word
+    # matches may or may not be wanted) and is true either way: a pointer, not an
+    # answer, so this tool's results stay descriptions only.
+    if (kind == "genes" and tools_catalog.looks_like_gene_name(query)
+            and (seen["empty"] or seen.get("no_whole_word"))):
+        out = _cap(out + "\n" + name_pointer(query))
     return out
 
 
-# One token with a digit or an inner capital: 'TFL1', 'WI12', 'alpha-SNAP', not 'kinase'.
-_NAME_LIKE = re.compile(r"(?=\S*(?:\d|(?<=.)[A-Z]))[A-Za-z][A-Za-z0-9._-]{1,24}")
+def name_pointer(query):
+    """One line for a tool that does not resolve gene names, on a name-like miss."""
+    return (f"{query!r} reads as a gene name. This tool does not resolve names; "
+            "mine_gene_symbol does (symbols, locus names, synonyms).")
 
 
 # --- a mine's own keyword search -----------------------------------------------------
@@ -1565,6 +1727,9 @@ def _keyword_search(args) -> str:
                      "this can count fewer than mine_gene_search's substring match."]
     if any(_BRACKET_RE.search(str(row[5])) for row, _held in items):
         tail.append(_BRACKET_NOTE)
+    if not items and any(not f.error for f in fetched) and \
+            tools_catalog.looks_like_gene_name(query.strip('"')):
+        tail.append(name_pointer(query.strip('"')))
     return _reply(args, title, query, fetched, items, head_extra=notes, tail_extra=tail)
 
 
@@ -1760,7 +1925,8 @@ _PAGE_ARGS = {
 }
 _GENE_ARG = {
     "gene": {"type": "string",
-             "description": "Gene ID, bare ('Glyma.11G089400') or fully qualified."},
+             "description": "Gene ID: a bare name, or fully qualified as "
+                                     "<abbrev>.<strain>.gnmN.annN.<name>."},
     **_MINE_ARGS,
     **_PAGE_ARGS,
 }
@@ -1816,13 +1982,14 @@ def mine_tools() -> list:
                                        "identifier shown in a previous result)."}},
             _gene_expression),
         _mk("mine_gene_symbol",
-            "A gene name to its gene IDs. A symbol (LIS curates them species-prefixed) gives full name, "
-            "synopsis and DOIs: the catalog's curated record, and every mine that holds "
-            "symbols for the genus, merged. A name no symbol record holds (a locus name, "
-            "a synonym) goes on to the mines' identifier lookup, the matching a mine's "
-            "list upload does, and, with a species taxon, to the name with that "
-            "species' symbol prefix. The other gene tools match identifiers, not "
-            "symbols.",
+            "A gene name (symbol, locus name, synonym) to its gene IDs. Every route "
+            "runs: symbol records (the catalog's curated symbols, species-prefixed, and "
+            "every mine's, with full name, synopsis and DOIs); the mines' identifier "
+            "lookup (IDs, names, synonyms, as a mine's list upload matches them); and, "
+            "with a species taxon, the name with that species' symbol prefix. The reply "
+            "opens with each gene found, the routes behind it, and the same gene on its "
+            "strain's other annotations. The other gene tools match identifiers, not "
+            "names.",
             {"symbol": {"type": "string",
                         "description": "Gene symbol or other gene name, as written. "
                                        "Case-insensitive, exact."},
@@ -1835,7 +2002,7 @@ def mine_tools() -> list:
             "one species' or genus's members, member_assembly/member_annotation one "
             "genome; assembly/annotation pick the gene's own copy. Members are "
             "homologs, paralogs included: not an orthology call.",
-            {"gene": {"type": "string", "description": "Gene identifier, e.g. 'Glyma.11G089400'."},
+            {"gene": {"type": "string", "description": "Gene ID, bare or fully qualified."},
              "family": {"type": "string",
                         "description": "Gene family identifier (legume.fam3 or legfed_v1_0), as "
                                        "mine_gene_families prints it. "

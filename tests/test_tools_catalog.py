@@ -587,3 +587,50 @@ def test_survey_lists_every_species_that_matches(tmp_path, monkeypatch):
         assert sum(line.startswith("  Genus") for line in out.splitlines()) == 45
     finally:
         C.reset()
+
+
+# --- pairwise participation: a pair counts for both its species ---------------------------
+@pytest.fixture
+def paired(tmp_path, monkeypatch, catalog):
+    """The fixture plus a soybean x common bean synteny pair filed under soybean only, as
+    LIS files Medicago's: the bean owns no synteny collection but takes part."""
+    doc = json.loads(json.dumps(CATALOG))
+    doc["pairwise"] = [
+        {"a": "glyma.Wm82.gnm4", "b": "phavu.G19833.gnm1", "kind": "synteny",
+         "collection": "Glycine/max/synteny/Wm82.gnm4.syn.ZZZZ", "file": "x.gff3.gz"},
+        {"a": "glyma.Wm82.gnm4", "b": "glyma.Wm82.gnm4", "kind": "synteny",
+         "collection": "Glycine/max/synteny/Wm82.gnm4.syn.ZZZZ", "file": "self.gff3.gz"}]
+    path = tmp_path / "paired.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    monkeypatch.setattr(C, "CATALOG_PATH", str(path))
+    C.reset()
+    yield
+    C.reset()
+
+
+def test_map_counts_a_pair_for_both_species_beside_the_collection_counts(paired):
+    lines = C.catalog_map().splitlines()
+    bean = [l for l in lines if l.startswith("Phaseolus vulgaris")][0]
+    assert bean.endswith("| pairwise: synteny with 1 assembly")
+    assert "synteny=" not in bean          # still no synteny collection of its own
+    soy = [l for l in lines if l.startswith("Glycine max")][0]
+    assert soy.endswith("| pairwise: synteny with 1 assembly")   # the self pair is not a partner
+    assert "filed under one of its two species" in " ".join(C.catalog_map().split())
+
+
+def test_survey_of_a_species_reports_the_pairs_it_takes_part_in(paired):
+    out = _survey(taxon="Phaseolus vulgaris")
+    assert "also takes part in pairwise files" in out
+    assert "synteny: 1 of its assemblies, with 1 partner assembly" in out
+
+
+def test_without_pairs_nothing_is_added(catalog):
+    assert "pairwise" not in C.catalog_map()
+    assert "takes part" not in _survey(taxon="Glycine max")
+
+
+def test_survey_needs_includes_a_species_whose_pairs_are_filed_under_its_partner(paired):
+    """'Which species have synteny?' must list the bean, which owns no synteny
+    collection: DSCensor's species_with counts a pair for both of its species."""
+    out = _survey(needs=["synteny"])
+    assert "Phaseolus vulgaris" in out and "Glycine max" in out

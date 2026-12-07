@@ -490,8 +490,8 @@ def _resolve_ncbi(inputs, record, index, sel):
         if match:
             wanted.setdefault(match.group(1), name)
         elif name:
-            sel.lines.append(f"not found {name}: not an NCBI Gene ID (LOC112749796, "
-                             "112749796 or GeneID:112749796); edirect(db='gene') finds them")
+            sel.lines.append(f"not found {name}: not an NCBI Gene ID (LOC<number>, "
+                             "<number> or GeneID:<number>); edirect(db='gene') finds them")
     if not wanted:
         return []
     try:

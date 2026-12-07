@@ -260,8 +260,8 @@ def _verify_datastore(subject, field, observed):
 def _verify_mine(subject, field, observed):
     parts = [p for p in str(subject).split("/") if p]
     if len(parts) != 3:
-        raise Refused("for a mine, 'subject' is '<mine>/<Class>/<primaryIdentifier>', e.g. "
-                      "'glycinemine/Gene/glyma.Wm82.gnm4.ann1.Glyma.11G089400'")
+        raise Refused("for a mine, 'subject' is '<mine>/<Class>/<primaryIdentifier>', a "
+                      "gene's being '<mine>/Gene/<abbrev>.<strain>.gnmN.annN.<name>'")
     mine, cls, ident = parts[0].lower(), parts[1], parts[2]
     if not re.fullmatch(r"[a-z0-9_-]+mine", mine) or not _FIELD_RE.match(cls):
         raise Refused(f"{parts[0]!r} / {cls!r} is not a mine name and class")
