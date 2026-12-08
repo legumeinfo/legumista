@@ -30,17 +30,25 @@ One known defect is worked around: a gene-model GFF3 published with only a CSI i
 added as a session track with its CSI when the instance's config names a `.tbi` (or,
 without placements, whenever the GFF3 is CSI-only).
 
-`gcv_link` — links into LIS's Genome Context Viewer (GCV), the same way. GCV opens genes,
-not coordinates: `/gene;<source>=<id>,<id>?neighbors=N` makes each gene a query track
-with N genes either side, and its names are LIS's full gene IDs, exactly what a selector
-returns. Which annotations an instance holds comes from the catalog when it records it:
+`gcv_link` — links into LIS's Genome Context Viewer (GCV), the same way. Since
+2026-12 GCV is federated: one viewer (gcv2.legumeinfo.org) over many databases, each a
+**source** (`glycine`, `lis`, `lis-fam3`, `glycine-pan5`, …) with its own gene-family
+base. GCV opens genes, not coordinates: `/gene;<source>=<id>,<id>?neighbors=N` makes
+each gene a query track with N genes either side, and its names are LIS's full gene IDs,
+exactly what a selector returns. GCV then searches every source that shares the query
+source's family base. `fig=cl:<gene>` opens the Figure tab on that gene's cluster: a
+publication figure the page's own WebMCP tools (make_figure, save_figure) adjust.
 
-    "gcv_instances": {"lis": {"url", "source", "status": "ok" | "unavailable"}}
-    collection["gcv"] = [{"instance", "source"}]      # on each annotation it holds
+Which sources hold an annotation comes from the catalog when it records it:
 
-File names cannot predict it (GCV's loader reads a `gcv_genes.gff3.gz` that few
-annotations publish, yet the instance holds more), so without placements the link is
-built anyway and every reply says membership was NOT CHECKED.
+    "gcv_sources": {"glycine": {"family_base", "status": "ok" | "unavailable", ...}}
+    collection["gcv"] = [{"source": "glycine"}, ...]    # on each annotation held
+
+A catalog built before federation records per-instance viewers instead
+(`"gcv_instances": {"lis_fam3": {"url", ...}}`, placements `{"instance", "source"}`);
+each instance is read as the source of the same name with `_` as `-`, and its old URL is
+ignored, since those paths no longer open a view. File names cannot predict membership,
+so without placements the link is built anyway and every reply says NOT CHECKED.
 """
 import json
 import os
@@ -65,7 +73,7 @@ PAD_BP = 1000
 _TRACK_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,200}$")
 _GENE_MODELS = ".gene_models_main.gff3.gz"
 
-GCV_URL = os.environ.get("LEGUMISTA_GCV_URL", "https://gcv.legumeinfo.org/")
+GCV_URL = os.environ.get("LEGUMISTA_GCV_URL", "https://gcv2.legumeinfo.org/")
 GCV_SOURCE = os.environ.get("LEGUMISTA_GCV_SOURCE", "lis")
 MAX_GCV_GENES = 20
 MAX_NEIGHBORS = 100
@@ -408,51 +416,102 @@ def _browser_link(args):  # noqa: C901 - one branch per input form and view
 
 
 # --- GCV --------------------------------------------------------------------------------
-def _gcv_instances(ctl):
-    """{instance_id: {"url", "source", "status", ...}}, or None when the catalog predates
-    GCV placements."""
-    found = (ctl.document.get("gcv_instances") if ctl is not None else None)
-    return found if isinstance(found, dict) and found else None
+LEGFED = "legfed_v1_0"
 
 
-def _gcv_placements(record, instance=None):
-    places = [p for p in record.get("gcv") or [] if isinstance(p, dict)]
-    return [p for p in places if instance is None or p.get("instance") == instance]
+def _legacy_source(instance):
+    """A pre-federation instance name as its federated source ID ('lis_fam3' -> 'lis-fam3')."""
+    return str(instance or "").replace("_", "-")
 
 
-def _choose_gcv(instances, record, explicit):
-    """(instance_id, "") or (None, reason), keeping "does not hold it" (a finding) apart
-    from "was unavailable" (unchecked), as _choose_instance does for JBrowse."""
-    ok = {i for i, meta in instances.items() if (meta or {}).get("status") == "ok"}
-    down = sorted(set(instances) - ok)
-    holding = {p.get("instance") for p in _gcv_placements(record)} & ok
+def _gcv_sources(ctl):
+    """({source_id: {"family_base", "status", ...}}, legacy) from the catalog, or
+    (None, False) when it predates GCV placements. Reads the federated table, else the
+    per-instance one (legacy=True: recorded before federation, so its absences are stale)."""
+    doc = ctl.document if ctl is not None else {}
+    found = doc.get("gcv_sources")
+    if isinstance(found, dict) and found:
+        return {k: dict(v or {}) for k, v in found.items()}, False
+    legacy = doc.get("gcv_instances")
+    if isinstance(legacy, dict) and legacy:
+        return {_legacy_source(k): {"family_base": (v or {}).get("family_base")
+                                    or (v or {}).get("family"),
+                                    "status": (v or {}).get("status"),
+                                    "fetched_at": (v or {}).get("fetched_at", "")}
+                for k, v in legacy.items()}, True
+    return None, False
+
+
+def _gcv_held(record):
+    """The source IDs the catalog places this annotation in."""
+    held = set()
+    for p in record.get("gcv") or []:
+        if not isinstance(p, dict):
+            continue
+        sid = _legacy_source(p["instance"]) if p.get("instance") else p.get("source")
+        if sid:
+            held.add(str(sid))
+    return held
+
+
+def _source_rank(sources, sid):
+    """Default choice: a genus's own legfed source, then 'lis', then the rest."""
+    return ((sources.get(sid) or {}).get("family_base") not in (None, LEGFED),
+            sid == "lis", sid)
+
+
+LEGACY_NOTE = ("the catalog's GCV record predates the federated viewer (2026-12), so it "
+               "may be held now")
+
+
+def _choose_gcv(sources, record, explicit, legacy=False):
+    """(source_id, held_ok, "") or (None, set(), reason), keeping "does not hold it" (a
+    finding) apart from "was unavailable" (unchecked), as _choose_instance does. A
+    pre-federation record's absences are stale: an explicit source is linked anyway."""
+    ok = {i for i, meta in sources.items() if (meta or {}).get("status") == "ok"}
+    down = sorted(set(sources) - ok)
+    holding = _gcv_held(record) & ok
     annotation = record["id"]
     if explicit:
-        if explicit not in instances:
-            return None, (f"no GCV instance {explicit!r}; the catalog knows "
-                          f"{', '.join(sorted(instances))}.")
+        if explicit not in sources and legacy:
+            return explicit, holding, ""        # sources added since are not listed
+        if explicit not in sources:
+            return None, set(), (f"no GCV source {explicit!r} in the catalog; it knows "
+                                 f"{', '.join(sorted(sources))}.")
         if explicit in down:
-            return None, (f"{explicit} was unavailable when the catalog was built, so "
-                          f"whether it holds {annotation} was NOT CHECKED.")
+            return None, set(), (f"GCV source {explicit} was unavailable when the catalog "
+                                 f"was built, so whether it holds {annotation} was NOT "
+                                 "CHECKED.")
+        if explicit not in holding and legacy:
+            return explicit, holding, ""
         if explicit not in holding:
-            return None, (f"{explicit} does not hold {annotation}"
-                          + (f"; {', '.join(sorted(holding))} does" if holding else "") + ".")
-        return explicit, ""
+            return None, set(), (f"GCV source {explicit} does not hold {annotation}"
+                                 + (f"; {', '.join(sorted(holding))} "
+                                    + ("does" if len(holding) == 1 else "do")
+                                    if holding else "") + ".")
+        return explicit, holding, ""
     if not holding:
         checked = ", ".join(sorted(ok)) or "none"
-        reason = f"no GCV instance holds {annotation} (checked: {checked})"
+        reason = f"no GCV source holds {annotation} (checked: {checked})"
         if down:
             reason += (f"; NOT CHECKED: {', '.join(down)} (unavailable when the catalog "
                        "was built), so it may be held there")
-        return None, reason + "."
-    return sorted(holding)[0], ""
+        if legacy:
+            reason += f"; {LEGACY_NOTE}; 'source' links to one anyway, unchecked"
+        return None, set(), reason + "."
+    return min(holding, key=lambda sid: _source_rank(sources, sid)), holding, ""
 
 
-def _gcv_url(base, source, gene_ids, neighbors):
+def _gcv_url(base, source, gene_ids, neighbors, figure=False):
     quote = urllib.parse.quote
     url = (base.rstrip("/") + "/gene;" + quote(source, safe="") + "="
            + ",".join(quote(g, safe="") for g in gene_ids))
-    return url + (f"?neighbors={neighbors}" if neighbors else "")
+    query = []
+    if neighbors:
+        query.append(f"neighbors={neighbors}")
+    if figure and gene_ids:
+        query.append("fig=cl:" + quote(gene_ids[0], safe=""))
+    return url + ("?" + "&".join(query) if query else "")
 
 
 def _gcv_link(args):
@@ -465,6 +524,13 @@ def _gcv_link(args):
         if isinstance(neighbors, bool) or not isinstance(neighbors, int) \
                 or not 1 <= neighbors <= MAX_NEIGHBORS:
             return fail(f"'neighbors' must be a whole number from 1 to {MAX_NEIGHBORS}.")
+    figure = args.get("figure") is True
+    # 'instance' is the pre-federation name of 'source'; old clients still send it.
+    explicit = (args.get("source") or "").strip() \
+        or _legacy_source((args.get("instance") or "").strip())
+    if explicit and not _TRACK_ID_RE.match(explicit):
+        return fail(f"'source' must be a GCV source ID such as 'glycine' or 'lis-fam3', "
+                    f"not {explicit!r}.")
     sel = G.resolve(args["genes"])
     if sel.error:
         return fail(sel.error)
@@ -479,36 +545,54 @@ def _gcv_link(args):
         lines.append(f"One GCV view takes at most {MAX_GCV_GENES} query genes; the "
                      "selection line names the offset for the rest.")
 
-    instances = _gcv_instances(ctl)
-    explicit = (args.get("instance") or "").strip()
-    if instances is None:
-        if explicit:
-            return fail("this catalog records no GCV instances, so 'instance' cannot be "
-                        "chosen; leave it out to use LEGUMISTA_GCV_URL.")
-        instance, base, source = None, GCV_URL, GCV_SOURCE
-        provenance = (f"This catalog records no GCV placements, so whether GCV holds "
-                      f"{record['id']} was NOT CHECKED.")
+    sources, legacy = _gcv_sources(ctl)
+    others = []
+    if sources is None:
+        source = explicit or GCV_SOURCE
+        family = None
+        provenance = (f"This catalog records no GCV placements, so whether GCV source "
+                      f"{source} holds {record['id']} was NOT CHECKED.")
     else:
-        instance, reason = _choose_gcv(instances, record, explicit)
-        if instance is None:
+        source, holding, reason = _choose_gcv(sources, record, explicit, legacy)
+        if source is None:
             return "\n".join(lines + [reason, catalog_stamp(ctl)])
-        meta = instances[instance] or {}
-        base = meta.get("url") or GCV_URL
-        place = _gcv_placements(record, instance)[0]
-        source = place.get("source") or meta.get("source") or GCV_SOURCE
-        fetched = meta.get("fetched_at", "")
-        provenance = (f"That {instance} holds {record['id']} is from the catalog's record "
-                      f"of it" + (f" ({fetched})" if fetched else "") + ".")
+        family = (sources.get(source) or {}).get("family_base")
+        fetched = (sources.get(source) or {}).get("fetched_at", "")
+        if source in holding:
+            provenance = (f"That {source} holds {record['id']} is from the catalog's "
+                          f"record of it" + (f" ({fetched})" if fetched else "") + ".")
+        else:
+            provenance = (f"Whether {source} holds {record['id']} was NOT CHECKED: the "
+                          f"catalog records it only in {', '.join(sorted(holding)) or 'no source'}, "
+                          f"and {LEGACY_NOTE}.")
+        others = [f"{sid} ({(sources.get(sid) or {}).get('family_base') or 'family base not recorded'})"
+                  for sid in sorted(holding - {source},
+                                    key=lambda sid: _source_rank(sources, sid))]
     if not _TRACK_ID_RE.match(str(source)):
         return fail(f"the catalog gives GCV source {source!r}, which is not a plain "
                     "identifier; this is a catalog defect.")
 
-    url = _gcv_url(base, source, [g.id for g in sel.genes], neighbors)
-    lines.append(f"GCV ({instance or 'configured instance'}: {base}), source {source}, "
-                 f"{len(sel.genes)} query gene(s), "
+    gene_ids = [g.id for g in sel.genes]
+    url = _gcv_url(GCV_URL, source, gene_ids, neighbors, figure)
+    lines.append(f"GCV ({GCV_URL}), source {source}"
+                 + (f", family base {family}" if family else "")
+                 + f", {len(sel.genes)} query gene(s), "
                  + (f"{neighbors} neighbors each side" if neighbors
-                    else "GCV's default neighbors"))
-    lines += [url, provenance, catalog_stamp(ctl)]
+                    else "GCV's default neighbors")
+                 + "; it searches every source sharing that family base.")
+    lines.append(url)
+    if others:
+        lines.append("Also held by: " + "; ".join(others) + ". 'source' picks one; GCV "
+                     "compares genes only within one family base.")
+    if figure:
+        lines.append(f"Opens on the Figure tab: a publication figure (SVG or PNG) of "
+                     f"{gene_ids[0]}'s cluster. In a browser with WebMCP, the page's "
+                     "tools make_figure and save_figure set and save it (describe_gcv "
+                     "lists them); the URL's fig records every choice.")
+    else:
+        lines.append("figure=true opens the view on its Figure tab, for a publication "
+                     "figure.")
+    lines += [provenance, catalog_stamp(ctl)]
     return "\n".join(lines)
 
 
@@ -546,9 +630,13 @@ def browser_tools() -> list:
             "neighbors": {"type": "integer",
                           "description": f"Genes shown either side of each query gene, "
                                          f"1–{MAX_NEIGHBORS}; default: GCV's own."},
-            "instance": {"type": "string",
-                         "description": "A GCV instance from the catalog (e.g. 'lis'); "
-                                        "default: one that holds the annotation."},
+            "source": {"type": "string",
+                       "description": "A GCV source (e.g. 'glycine', 'lis', 'lis-fam3'); "
+                                      "default: one that holds the annotation, the "
+                                      "genus's own first."},
+            "figure": {"type": "boolean",
+                       "description": "Open on the Figure tab: a publication figure of "
+                                      "the first gene's cluster."},
         },
         "required": ["genes"],
     }
@@ -573,7 +661,7 @@ def browser_tools() -> list:
         description=(
             f"A link that opens genes in LIS's Genome Context Viewer: each gene (up to "
             f"{MAX_GCV_GENES}) as a query track with its neighbors, beside similar "
-            "contexts GCV finds in other genomes by gene family, with macro-synteny. "
-            "Builds a URL only; says when GCV does not hold the annotation, or that it "
-            "could not check."),
+            "contexts GCV finds in other genomes by gene family, with macro-synteny, "
+            "and optionally a publication figure. Builds a URL only; says which GCV "
+            "sources hold the annotation, or that it could not check."),
         parameters=gcv_params, read_only=True, run=run_gcv)]

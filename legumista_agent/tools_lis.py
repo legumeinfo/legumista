@@ -736,7 +736,7 @@ _DESCRIPTION_WIDTH = 100
 
 # Genes listed either side of one gene: tandem arrays, clusters and copy-number repeats
 # show up as neighbours, and the region call that lists more is given with them.
-NEIGHBOURS = int(os.environ.get("LEGUMISTA_LIS_NEIGHBOURS", "10"))
+NEIGHBOURS = int(os.environ.get("LEGUMISTA_LIS_NEIGHBOURS", "5"))
 
 
 def _bed_genes(bed, contig):

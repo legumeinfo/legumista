@@ -208,8 +208,10 @@ GFF3 `Note`. A length far below the rest of a family usually marks a partial mod
 - A Genome Context Viewer link for a selector: each gene a query track with `neighbors`
   either side, aligned to similar contexts in other genomes by gene family. GCV takes
   genes, not coordinates; a `region` selector picks them. At most 20 per view.
-- Whether GCV holds the annotation comes from the catalog's record of each instance; a
-  catalog without one gives the link marked NOT CHECKED. It reads no data.
+- GCV is one viewer over many sources (`glycine`, `lis`, `lis-fam3`, …), each with a
+  gene-family base, and compares only within one base. The reply names the sources the
+  catalog says hold the annotation (NOT CHECKED without a record); `source` picks one.
+  `figure=true` opens a publication figure of the view. It reads no data.
 
 ## Mines
 

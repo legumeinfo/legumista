@@ -744,7 +744,7 @@ def test_the_dotplot_uses_the_placed_synteny_track(placed):
 
 
 # --- gcv_link -----------------------------------------------------------------------------
-GCV = "https://gcv.legumeinfo.org/"
+GCV = "https://gcv2.legumeinfo.org/"
 
 
 def gcv(**args):
@@ -754,7 +754,7 @@ def gcv(**args):
 def test_a_gcv_link_names_the_genes_by_their_lis_ids(world):
     out = gcv(genes={"ids": ["GmNARK"], "collection": "Wm82.gnm4.ann1.T8TQ"}, neighbors=8)
     assert _links(out.text) == [f"{GCV}gene;lis={Bg}?neighbors=8"]
-    assert "whether GCV holds Wm82.gnm4.ann1.T8TQ was NOT CHECKED" in out.text
+    assert "whether GCV source lis holds Wm82.gnm4.ann1.T8TQ was NOT CHECKED" in out.text
 
 
 def test_a_region_selector_gives_one_view_in_genome_order(world):
@@ -771,57 +771,106 @@ def test_more_genes_than_one_view_takes_names_the_next_offset(world, monkeypatch
     assert "at most 2 query genes" in out.text
 
 
-def test_gcv_link_refuses_coordinates_and_bad_neighbors(world):
+def test_gcv_link_refuses_coordinates_bad_neighbors_and_bad_sources(world):
     assert "not coordinates" in gcv(region=f"{GM12}:1-2000").text
     sel = {"ids": [A], "collection": "Wm82.gnm4.ann1.T8TQ"}
     for bad in (0, B.MAX_NEIGHBORS + 1, "10", True):
         out = gcv(genes=sel, neighbors=bad)
         assert out.is_error and f"from 1 to {B.MAX_NEIGHBORS}" in out.text, bad
+    out = gcv(genes=sel, source="lis;evil=x")
+    assert out.is_error and "GCV source ID" in out.text
+
+
+def test_a_figure_link_opens_the_figure_tab_on_the_first_genes_cluster(world):
+    out = gcv(genes={"region": f"{GM12}:1-2000"}, neighbors=10, figure=True)
+    assert _links(out.text) == [f"{GCV}gene;lis={A},{Bg},{Cg}?neighbors=10&fig=cl:{A}"]
+    assert "Figure tab" in out.text and "make_figure" in out.text
+    plain = gcv(genes={"region": f"{GM12}:1-2000"})
+    assert "fig=" not in _links(plain.text)[0] and "figure=true" in plain.text
+
+
+def _write_catalog(edit):
+    doc = json.loads(open(C.CATALOG_PATH).read())
+    edit(doc, {c["id"]: c for c in doc["collections"]})
+    open(C.CATALOG_PATH, "w").write(json.dumps(doc))
+    C.reset()
 
 
 @pytest.fixture
 def gcv_placed(world):
-    """The fixture catalog with GCV placements: one instance up holding the gnm4
-    annotation, one unavailable at build time."""
-    doc = json.loads(open(C.CATALOG_PATH).read())
-    doc["gcv_instances"] = {
-        "lis": {"url": "https://gcv.example.org/", "source": "lis", "status": "ok",
-                "fetched_at": "2026-10-12T12:00:00Z"},
-        "mirror": {"url": "https://gcv-mirror.example.org/", "source": "lis",
-                   "status": "unavailable", "detail": "HTTP 503"}}
-    by_id = {c["id"]: c for c in doc["collections"]}
-    by_id["Wm82.gnm4.ann1.T8TQ"]["gcv"] = [{"instance": "lis", "source": "legumes"}]
-    open(C.CATALOG_PATH, "w").write(json.dumps(doc))
-    C.reset()
+    """The federated catalog: the gnm4 annotation held by three sources of two family
+    bases, and one source unavailable at build time."""
+    def edit(doc, by_id):
+        doc["gcv_sources"] = {
+            "lis": {"family_base": "legfed_v1_0", "status": "ok",
+                    "fetched_at": "2026-12-08T00:00:00Z"},
+            "glycine": {"family_base": "legfed_v1_0", "status": "ok"},
+            "glycine-fam3": {"family_base": "Legume.fam3", "status": "ok"},
+            "lis-fam3": {"family_base": "Legume.fam3", "status": "ok"},
+            "phaseolus": {"family_base": "legfed_v1_0", "status": "unavailable"}}
+        by_id["Wm82.gnm4.ann1.T8TQ"]["gcv"] = [
+            {"source": "lis"}, {"source": "glycine-fam3"}, {"source": "glycine"}]
+    _write_catalog(edit)
     return world
 
 
-def test_a_placed_gcv_link_uses_the_catalogs_instance_and_source(gcv_placed):
+def test_a_placed_gcv_link_prefers_the_genus_source_and_names_the_others(gcv_placed):
     out = gcv(genes={"ids": [A], "collection": "Wm82.gnm4.ann1.T8TQ"})
-    assert _links(out.text) == [f"https://gcv.example.org/gene;legumes={A}"]
-    assert "That lis holds Wm82.gnm4.ann1.T8TQ is from the catalog's record" in out.text
+    assert _links(out.text) == [f"{GCV}gene;glycine={A}"]
+    assert "source glycine, family base legfed_v1_0" in out.text
+    assert "Also held by: lis (legfed_v1_0); glycine-fam3 (Legume.fam3)" in out.text
+    assert "That glycine holds Wm82.gnm4.ann1.T8TQ is from the catalog's record" in out.text
     assert "NOT CHECKED" not in out.text
+
+
+def test_an_explicit_source_is_used_and_checked(gcv_placed):
+    sel = {"ids": [A], "collection": "Wm82.gnm4.ann1.T8TQ"}
+    out = gcv(genes=sel, source="glycine-fam3")
+    assert _links(out.text) == [f"{GCV}gene;glycine-fam3={A}"]
+    assert "family base Legume.fam3" in out.text
+    assert "NOT CHECKED" in gcv(genes=sel, source="phaseolus").text
+    assert "no GCV source 'elsewhere'" in gcv(genes=sel, source="elsewhere").text
+    assert "does not hold Wm82.gnm4.ann1.T8TQ; glycine, glycine-fam3, lis do." in \
+        gcv(genes=sel, source="lis-fam3").text
+    # the pre-federation argument still works, in its old spelling
+    assert _links(gcv(genes=sel, instance="glycine_fam3").text) == [
+        f"{GCV}gene;glycine-fam3={A}"]
 
 
 def test_an_annotation_gcv_does_not_hold_is_a_finding_with_what_was_checked(gcv_placed):
     out = gcv(genes={"ids": [f"{PV}.Phvul.002G100400"], "collection": "G19833.gnm2.ann1.pScz"})
     assert not out.is_error and not _links(out.text)
-    assert "no GCV instance holds G19833.gnm2.ann1.pScz (checked: lis)" in out.text
-    assert "NOT CHECKED: mirror" in out.text
+    assert "no GCV source holds G19833.gnm2.ann1.pScz (checked: glycine, glycine-fam3, lis, lis-fam3)" \
+        in out.text
+    assert "NOT CHECKED: phaseolus" in out.text
 
 
-def test_an_explicit_gcv_instance_is_checked(gcv_placed):
-    sel = {"ids": [A], "collection": "Wm82.gnm4.ann1.T8TQ"}
-    assert "NOT CHECKED" in gcv(genes=sel, instance="mirror").text
-    assert "no GCV instance 'elsewhere'" in gcv(genes=sel, instance="elsewhere").text
+def test_a_pre_federation_catalog_is_read_as_sources_on_the_one_viewer(world):
+    """Catalogs built before 2026-12 list per-instance viewers whose paths no longer open
+    a view: each instance is read as the source of that name, on GCV_URL."""
+    def edit(doc, by_id):
+        doc["gcv_instances"] = {
+            "lis_fam3": {"url": "https://gcv2.legumeinfo.org/lis_fam3/gcv/", "source": "lis",
+                         "status": "ok", "family": "legume.fam3"}}
+        by_id["Wm82.gnm4.ann1.T8TQ"]["gcv"] = [{"instance": "lis_fam3", "source": "lis"}]
+    _write_catalog(edit)
+    out = gcv(genes={"ids": [A], "collection": "Wm82.gnm4.ann1.T8TQ"})
+    assert _links(out.text) == [f"{GCV}gene;lis-fam3={A}"]
+    assert "/lis_fam3/gcv/" not in out.text
+    # its absences are stale, so an explicit source is linked anyway, marked unchecked
+    out = gcv(genes={"ids": [A], "collection": "Wm82.gnm4.ann1.T8TQ"}, source="glycine")
+    assert _links(out.text) == [f"{GCV}gene;glycine={A}"]
+    assert "Whether glycine holds Wm82.gnm4.ann1.T8TQ was NOT CHECKED" in out.text
+    assert "predates the federated viewer" in out.text
+    miss = gcv(genes={"ids": [f"{PV}.Phvul.002G100400"], "collection": "G19833.gnm2.ann1.pScz"})
+    assert not _links(miss.text) and "predates the federated viewer" in miss.text
 
 
-def test_a_source_that_is_not_an_identifier_is_a_catalog_defect(gcv_placed):
-    doc = json.loads(open(C.CATALOG_PATH).read())
-    next(c for c in doc["collections"] if c["id"] == "Wm82.gnm4.ann1.T8TQ")["gcv"] = [
-        {"instance": "lis", "source": "lis;evil=x"}]
-    open(C.CATALOG_PATH, "w").write(json.dumps(doc))
-    C.reset()
+def test_a_source_that_is_not_an_identifier_is_a_catalog_defect(world):
+    def edit(doc, by_id):
+        doc["gcv_sources"] = {"lis;evil=x": {"status": "ok"}}
+        by_id["Wm82.gnm4.ann1.T8TQ"]["gcv"] = [{"source": "lis;evil=x"}]
+    _write_catalog(edit)
     out = gcv(genes={"ids": [A], "collection": "Wm82.gnm4.ann1.T8TQ"})
     assert out.is_error and "catalog defect" in out.text
 
