@@ -39,10 +39,16 @@ exactly what a selector returns. GCV then searches every source that shares the 
 source's family base. `fig=cl:<gene>` opens the Figure tab on that gene's cluster: a
 publication figure the page's own WebMCP tools (make_figure, save_figure) adjust.
 
-Which sources hold an annotation comes from the catalog when it records it:
+Which sources hold an annotation comes from the catalog when it records it
+(LIS-autocontent writes it from its gcv.yml):
 
-    "gcv_sources": {"glycine": {"family_base", "status": "ok" | "unavailable", ...}}
+    "gcv_sources": {"glycine": {"name", "family_base", "status": "ok" | "unavailable",
+                                "url", "services", "detail"?}}
     collection["gcv"] = [{"source": "glycine"}, ...]    # on each annotation held
+
+`url` is the viewer serving the source, used in place of LEGUMISTA_GCV_URL. An
+unavailable source is one whose contents the catalog could not record (a source served
+from an existing database is one), so it is linked when asked for, marked NOT CHECKED.
 
 A catalog built before federation records per-instance viewers instead
 (`"gcv_instances": {"lis_fam3": {"url", ...}}`, placements `{"instance", "source"}`);
@@ -419,9 +425,9 @@ def _browser_link(args):  # noqa: C901 - one branch per input form and view
 LEGFED = "legfed_v1_0"
 
 
-def _legacy_source(instance):
-    """A pre-federation instance name as its federated source ID ('lis_fam3' -> 'lis-fam3')."""
-    return str(instance or "").replace("_", "-")
+_legacy_source = tools_lis.legacy_gcv_source
+_gcv_held = tools_lis.gcv_held
+_VIEWER_RE = re.compile(r"https://[A-Za-z0-9.\-]+(?::[0-9]+)?/[A-Za-z0-9._~\-/]*")
 
 
 def _gcv_sources(ctl):
@@ -442,16 +448,16 @@ def _gcv_sources(ctl):
     return None, False
 
 
-def _gcv_held(record):
-    """The source IDs the catalog places this annotation in."""
-    held = set()
-    for p in record.get("gcv") or []:
-        if not isinstance(p, dict):
-            continue
-        sid = _legacy_source(p["instance"]) if p.get("instance") else p.get("source")
-        if sid:
-            held.add(str(sid))
-    return held
+def _gcv_viewer(meta, legacy):
+    """(viewer URL, display name) for a source: the catalog's, as browser_link takes
+    each JBrowse instance's URL from it, else GCV_URL. A pre-federation record's URLs
+    are per-instance paths that no longer open a view, so they are never used."""
+    meta = meta or {}
+    url = str(meta.get("url") or "")
+    if legacy or not _VIEWER_RE.fullmatch(url):
+        url = GCV_URL
+    name = " ".join(str(meta.get("name") or "").split())[:60]
+    return (url if url.endswith("/") else url + "/"), name
 
 
 def _source_rank(sources, sid):
@@ -466,8 +472,10 @@ LEGACY_NOTE = ("the catalog's GCV record predates the federated viewer (2026-12)
 
 def _choose_gcv(sources, record, explicit, legacy=False):
     """(source_id, held_ok, "") or (None, set(), reason), keeping "does not hold it" (a
-    finding) apart from "was unavailable" (unchecked), as _choose_instance does. A
-    pre-federation record's absences are stale: an explicit source is linked anyway."""
+    finding) apart from "was unavailable" (unchecked), as _choose_instance does. An
+    unavailable source is one whose contents the catalog could not record, not one that
+    is down, so asked for by name it is linked, unchecked; so is any source a
+    pre-federation record names, since its absences are stale."""
     ok = {i for i, meta in sources.items() if (meta or {}).get("status") == "ok"}
     down = sorted(set(sources) - ok)
     holding = _gcv_held(record) & ok
@@ -479,9 +487,7 @@ def _choose_gcv(sources, record, explicit, legacy=False):
             return None, set(), (f"no GCV source {explicit!r} in the catalog; it knows "
                                  f"{', '.join(sorted(sources))}.")
         if explicit in down:
-            return None, set(), (f"GCV source {explicit} was unavailable when the catalog "
-                                 f"was built, so whether it holds {annotation} was NOT "
-                                 "CHECKED.")
+            return explicit, holding, ""
         if explicit not in holding and legacy:
             return explicit, holding, ""
         if explicit not in holding:
@@ -497,7 +503,9 @@ def _choose_gcv(sources, record, explicit, legacy=False):
             reason += (f"; NOT CHECKED: {', '.join(down)} (unavailable when the catalog "
                        "was built), so it may be held there")
         if legacy:
-            reason += f"; {LEGACY_NOTE}; 'source' links to one anyway, unchecked"
+            reason += f"; {LEGACY_NOTE}"
+        if down or legacy:
+            reason += "; 'source' links to one anyway, unchecked"
         return None, set(), reason + "."
     return min(holding, key=lambda sid: _source_rank(sources, sid)), holding, ""
 
@@ -550,6 +558,7 @@ def _gcv_link(args):
     if sources is None:
         source = explicit or GCV_SOURCE
         family = None
+        base, name = GCV_URL, ""
         provenance = (f"This catalog records no GCV placements, so whether GCV source "
                       f"{source} holds {record['id']} was NOT CHECKED.")
     else:
@@ -558,9 +567,15 @@ def _gcv_link(args):
             return "\n".join(lines + [reason, catalog_stamp(ctl)])
         family = (sources.get(source) or {}).get("family_base")
         fetched = (sources.get(source) or {}).get("fetched_at", "")
+        base, name = _gcv_viewer(sources.get(source), legacy)
         if source in holding:
             provenance = (f"That {source} holds {record['id']} is from the catalog's "
                           f"record of it" + (f" ({fetched})" if fetched else "") + ".")
+        elif not legacy:
+            detail = str((sources.get(source) or {}).get("detail") or "").splitlines()
+            provenance = (f"Whether {source} holds {record['id']} was NOT CHECKED: the "
+                          f"source was unavailable when the catalog was built"
+                          + (f" ({detail[0][:200]})" if detail else "") + ".")
         else:
             provenance = (f"Whether {source} holds {record['id']} was NOT CHECKED: the "
                           f"catalog records it only in {', '.join(sorted(holding)) or 'no source'}, "
@@ -573,8 +588,9 @@ def _gcv_link(args):
                     "identifier; this is a catalog defect.")
 
     gene_ids = [g.id for g in sel.genes]
-    url = _gcv_url(GCV_URL, source, gene_ids, neighbors, figure)
-    lines.append(f"GCV ({GCV_URL}), source {source}"
+    url = _gcv_url(base, source, gene_ids, neighbors, figure)
+    lines.append(f"GCV ({base}), source {source}"
+                 + (f" ({name})" if name and name != source else "")
                  + (f", family base {family}" if family else "")
                  + f", {len(sel.genes)} query gene(s), "
                  + (f"{neighbors} neighbors each side" if neighbors

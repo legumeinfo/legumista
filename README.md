@@ -399,7 +399,7 @@ client refreshes it.
 | `LEGUMISTA_DEPLOYMENT` | `public` advertises every tool as read-only, so a public host's users are not prompted. Anything else (the default) keeps the hints honest: local users are asked before a tool writes or files an issue |
 | `LEGUMISTA_JBROWSE_INSTANCE` | The JBrowse instance `browser_link` prefers when several serve an assembly. Default `all-genera` |
 | `LEGUMISTA_JBROWSE_URL` | The instance `browser_link` targets when the catalog records no JBrowse placements (names are then predicted). Default: LIS all-genera |
-| `LEGUMISTA_GCV_URL`, `LEGUMISTA_GCV_SOURCE` | The federated GCV viewer every `gcv_link` opens, and the source it uses when the catalog records no GCV placements. Defaults `https://gcv2.legumeinfo.org/` and `lis` |
+| `LEGUMISTA_GCV_URL`, `LEGUMISTA_GCV_SOURCE` | The federated GCV viewer `gcv_link` opens when the catalog names none for the source, and the source it uses when the catalog records no GCV placements. Defaults `https://gcv2.legumeinfo.org/` and `lis` |
 | `LEGUMISTA_GITHUB_APP_ID` | The GitHub App `report_data_issue` files as (with `--allow-report`). Give the App only the Issues read & write permission and install it only on the target repository |
 | `LEGUMISTA_GITHUB_APP_KEY_FILE` | Path to the App's private key (PEM). Mount it read-only; it never leaves the server |
 | `LEGUMISTA_GITHUB_APP_INSTALLATION_ID` | Optional: the App's installation ID. Unset, it is looked up from the target repository |

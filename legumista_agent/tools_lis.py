@@ -333,6 +333,25 @@ _RECORD_FIELDS = (
 )
 
 
+def legacy_gcv_source(instance):
+    """A pre-federation GCV instance name as its federated source ID ('lis_fam3' ->
+    'lis-fam3')."""
+    return str(instance or "").replace("_", "-")
+
+
+def gcv_held(record):
+    """The GCV source IDs the catalog places this annotation in. A placement recorded
+    before federation names an instance, read as the source of the same name."""
+    held = set()
+    for p in record.get("gcv") or []:
+        if not isinstance(p, dict):
+            continue
+        sid = legacy_gcv_source(p["instance"]) if p.get("instance") else p.get("source")
+        if sid:
+            held.add(str(sid))
+    return held
+
+
 def _record_lines(record):
     """Everything the catalog records about one collection, as `key: value` lines."""
     def text(value):
@@ -363,6 +382,9 @@ def _record_lines(record):
         if record.get(key):
             lines.append(f"{label}: {text(record[key])}"
                          + ("  (inherited from derived_from)" if key in inherited else ""))
+    held = gcv_held(record)
+    if held:
+        lines.append(f"GCV sources: {', '.join(sorted(held))}   -> gcv_link")
     return lines
 
 

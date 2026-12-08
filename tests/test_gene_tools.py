@@ -804,10 +804,14 @@ def gcv_placed(world):
         doc["gcv_sources"] = {
             "lis": {"family_base": "legfed_v1_0", "status": "ok",
                     "fetched_at": "2026-12-08T00:00:00Z"},
-            "glycine": {"family_base": "legfed_v1_0", "status": "ok"},
-            "glycine-fam3": {"family_base": "Legume.fam3", "status": "ok"},
+            "glycine": {"name": "Glycine", "family_base": "legfed_v1_0", "status": "ok",
+                        "url": GCV, "services": f"{GCV}api/glycine/"},
+            "glycine-fam3": {"name": "Glycine fam3", "family_base": "Legume.fam3",
+                             "status": "ok"},
             "lis-fam3": {"family_base": "Legume.fam3", "status": "ok"},
-            "phaseolus": {"family_base": "legfed_v1_0", "status": "unavailable"}}
+            "phaseolus": {"family_base": "legfed_v1_0", "status": "unavailable",
+                          "detail": "served from an existing database, not built from "
+                                    "gcv.yml's members"}}
         by_id["Wm82.gnm4.ann1.T8TQ"]["gcv"] = [
             {"source": "lis"}, {"source": "glycine-fam3"}, {"source": "glycine"}]
     _write_catalog(edit)
@@ -817,7 +821,7 @@ def gcv_placed(world):
 def test_a_placed_gcv_link_prefers_the_genus_source_and_names_the_others(gcv_placed):
     out = gcv(genes={"ids": [A], "collection": "Wm82.gnm4.ann1.T8TQ"})
     assert _links(out.text) == [f"{GCV}gene;glycine={A}"]
-    assert "source glycine, family base legfed_v1_0" in out.text
+    assert "source glycine (Glycine), family base legfed_v1_0" in out.text
     assert "Also held by: lis (legfed_v1_0); glycine-fam3 (Legume.fam3)" in out.text
     assert "That glycine holds Wm82.gnm4.ann1.T8TQ is from the catalog's record" in out.text
     assert "NOT CHECKED" not in out.text
@@ -828,7 +832,12 @@ def test_an_explicit_source_is_used_and_checked(gcv_placed):
     out = gcv(genes=sel, source="glycine-fam3")
     assert _links(out.text) == [f"{GCV}gene;glycine-fam3={A}"]
     assert "family base Legume.fam3" in out.text
-    assert "NOT CHECKED" in gcv(genes=sel, source="phaseolus").text
+    # an unavailable source's contents are unknown, not absent: linked, unchecked
+    out = gcv(genes=sel, source="phaseolus")
+    assert _links(out.text) == [f"{GCV}gene;phaseolus={A}"]
+    assert ("Whether phaseolus holds Wm82.gnm4.ann1.T8TQ was NOT CHECKED: the source was "
+            "unavailable when the catalog was built (served from an existing database"
+            in out.text)
     assert "no GCV source 'elsewhere'" in gcv(genes=sel, source="elsewhere").text
     assert "does not hold Wm82.gnm4.ann1.T8TQ; glycine, glycine-fam3, lis do." in \
         gcv(genes=sel, source="lis-fam3").text
@@ -837,12 +846,32 @@ def test_an_explicit_source_is_used_and_checked(gcv_placed):
         f"{GCV}gene;glycine-fam3={A}"]
 
 
+def test_the_viewer_is_the_one_the_catalog_names_for_the_source(gcv_placed):
+    def edit(doc, by_id):
+        doc["gcv_sources"]["glycine"]["url"] = "https://gcv-staging.example.org/"
+        doc["gcv_sources"]["lis"]["url"] = "javascript:alert(1)//"
+    _write_catalog(edit)
+    sel = {"ids": [A], "collection": "Wm82.gnm4.ann1.T8TQ"}
+    out = gcv(genes=sel)
+    assert _links(out.text) == [f"https://gcv-staging.example.org/gene;glycine={A}"]
+    assert "GCV (https://gcv-staging.example.org/), source glycine" in out.text
+    # a URL that is not a plain https viewer is ignored for LEGUMISTA_GCV_URL
+    assert _links(gcv(genes=sel, source="lis").text) == [f"{GCV}gene;lis={A}"]
+
+
+def test_lis_files_names_the_gcv_sources_holding_a_collection(gcv_placed):
+    out = L._files({"collection": "Wm82.gnm4.ann1.T8TQ"})
+    assert "GCV sources: glycine, glycine-fam3, lis   -> gcv_link" in out
+    assert "GCV sources" not in L._files({"collection": "G19833.gnm2.ann1.pScz"})
+
+
 def test_an_annotation_gcv_does_not_hold_is_a_finding_with_what_was_checked(gcv_placed):
     out = gcv(genes={"ids": [f"{PV}.Phvul.002G100400"], "collection": "G19833.gnm2.ann1.pScz"})
     assert not out.is_error and not _links(out.text)
     assert "no GCV source holds G19833.gnm2.ann1.pScz (checked: glycine, glycine-fam3, lis, lis-fam3)" \
         in out.text
     assert "NOT CHECKED: phaseolus" in out.text
+    assert "'source' links to one anyway, unchecked" in out.text
 
 
 def test_a_pre_federation_catalog_is_read_as_sources_on_the_one_viewer(world):
