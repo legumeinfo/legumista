@@ -16,6 +16,8 @@ read-only flag becomes the MCP `readOnlyHint` annotation.
 module stays cheap until you actually serve. The server is started via `legumista mcp`.
 """
 
+import os
+
 
 # Registry mapping tool name -> the legumista async handler. Kept module-level (not a
 # field on the pydantic FastMCP Tool model) so the bridge subclass stays a plain schema
@@ -36,11 +38,7 @@ def _normalize_params(schema: dict) -> dict:
 
 def _make_bridge_class():
     """Build the FastMCP Tool subclass lazily (needs fastmcp imported first)."""
-    # Import both from the `fastmcp.tools` package root, not `fastmcp.tools.tool`:
-    # fastmcp 4.0 removed that submodule, and the package root exports both names on
-    # 3.x and 4.x alike. 2.x does not export ToolResult at all, which is why the
-    # dependency is pinned to fastmcp>=3.0,<5; CI runs both majors.
-    from fastmcp.exceptions import ToolError
+    # From the `fastmcp.tools` package root: fastmcp 4.0 removed `fastmcp.tools.tool`.
     from fastmcp.tools import Tool as FastMCPTool, ToolResult
     from mcp.types import TextContent
 
@@ -52,15 +50,9 @@ def _make_bridge_class():
         async def run(self, arguments: dict) -> ToolResult:
             out = coerce(await _HANDLERS[self.name](arguments or {}))
             content = [TextContent(type="text", text=out.text)]
-            if not out.is_error:
-                return ToolResult(content=content)
-            try:
-                # fastmcp >= 4: flag the result without raising (no traceback in the log).
-                return ToolResult(content=content, is_error=True)
-            except TypeError:
-                # fastmcp 3.x: ToolResult has no is_error; ToolError is the supported way
-                # to return isError=true with our text intact.
-                raise ToolError(out.text) from None
+            # A failure is flagged on the result, not raised: no traceback in the log,
+            # and the model sees our text (the SDK masks an exception's own message).
+            return ToolResult(content=content, is_error=out.is_error)
 
     return _BridgeTool
 
@@ -74,6 +66,7 @@ def build_server(name: str = "legumista", *, allow_write: bool = False,
     becomes the MCP `readOnlyHint` annotation. The MCP server has no permission gate, so
     `allow_write` is the sole control over the write-capable genomics tools: when False
     (default) their write operations fail closed and only read subcommands run."""
+    import fastmcp
     from fastmcp import FastMCP
 
     import config
@@ -105,6 +98,13 @@ def build_server(name: str = "legumista", *, allow_write: bool = False,
     resident_map = catalog_map()
     if resident_map:
         instructions = f"{instructions}\n\n---\n\n{resident_map}"
+
+    # No `subscriptions/listen` streams (on by default since fastmcp 4.2.5): each would
+    # hold a connection open for a client's whole stay, and nothing here ever changes the
+    # tool list. Clients are told listChanged=false. FASTMCP_ENABLE_SUBSCRIPTIONS_LISTEN,
+    # when set, still decides.
+    if "FASTMCP_ENABLE_SUBSCRIPTIONS_LISTEN" not in os.environ:
+        fastmcp.settings.enable_subscriptions_listen = False
 
     server = FastMCP(name=name, instructions=instructions)
 
@@ -166,4 +166,54 @@ def serve(transport: str = "stdio", host: str = "127.0.0.1", port: int = 8000,
     if transport == "stdio":
         server.run(transport="stdio", show_banner=show_banner)
     else:
-        server.run(transport=transport, host=host, port=port, show_banner=show_banner)
+        server.run(transport=transport, host=host, port=port, show_banner=show_banner,
+                   **http_options(server, log))
+
+
+DEFAULT_SESSION_IDLE_TIMEOUT = 7 * 24 * 3600
+
+
+def session_idle_timeout() -> float | None:
+    """Seconds a handshake-era HTTP session may sit idle before the server drops it:
+    LEGUMISTA_SESSION_IDLE_TIMEOUT, default 7 days; 'none' or 0 keeps sessions until the
+    client deletes them or the server restarts. The MCP SDK's own default is 30 minutes,
+    which would make a client that pauses for lunch reconnect. A session with a request
+    running or its GET stream open is never idle. Sessionless 2026-07-28 clients are
+    not affected."""
+    raw = os.environ.get("LEGUMISTA_SESSION_IDLE_TIMEOUT", "").strip().lower()
+    if not raw:
+        return float(DEFAULT_SESSION_IDLE_TIMEOUT)
+    if raw in ("none", "off", "0"):
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        raise SystemExit(f"LEGUMISTA_SESSION_IDLE_TIMEOUT={raw!r} is not a number of "
+                         "seconds or 'none'") from None
+    if value < 0:
+        raise SystemExit("LEGUMISTA_SESSION_IDLE_TIMEOUT must not be negative")
+    return value
+
+
+def http_options(server, log) -> dict:
+    """What an HTTP server adds for operators: `GET /health` for the container's probe,
+    one `[req]` line per request (see `request_log`) in place of uvicorn's access log,
+    and the session idle timeout. Returns the keyword arguments for `FastMCP.run`."""
+    import fastmcp
+    from starlette.middleware import Middleware
+    from starlette.responses import JSONResponse
+
+    from .request_log import HEALTH_PATH, RequestLogMiddleware
+
+    @server.custom_route(HEALTH_PATH, methods=["GET"])
+    async def health(_request):                  # noqa: ANN001 - starlette Request
+        return JSONResponse({"status": "ok"})
+
+    # `run` takes no idle timeout; `http_app` reads this setting when it is given none.
+    timeout = session_idle_timeout()
+    fastmcp.settings.http_session_idle_timeout = timeout
+    log(f"[*] request log: on ([req] lines); health check: GET {HEALTH_PATH}; idle "
+        f"sessions: " + ("kept until deleted" if timeout is None
+                         else f"dropped after {timeout / 86400:g} days"))
+    return {"middleware": [Middleware(RequestLogMiddleware, log=log)],
+            "uvicorn_config": {"access_log": False}}

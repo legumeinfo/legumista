@@ -263,9 +263,32 @@ The most useful ones:
 | `LEGUMISTA_BIND` | Host interface to publish on. Default `127.0.0.1` — this machine only |
 | `LEGUMISTA_PORT` | Host port. Default `8000` |
 | `LEGUMISTA_CATALOG_POLL` | Seconds between freshness checks. Default `86400`; `0` disables |
+| `LEGUMISTA_SESSION_IDLE_TIMEOUT` | Seconds before an idle session is dropped. Default `604800` (7 days); `none` keeps them |
 
 To pin a catalog rather than downloading one, uncomment the `./catalog.json` mount in
 `compose.yaml` and set `LEGUMISTA_CATALOG_PATH=/etc/legumista/catalog.json` in `.env`.
+
+**Logs.** Over HTTP the server writes one `[req]` line per request when its response
+ends, in place of uvicorn's access log:
+
+```text
+[req] 2026-12-08T22:54:59.357Z POST /mcp 200 sse rpc=initialize#0 sess=new:19c23112 open=1 ip=198.51.100.9 ua="node" ms=2 bytes=30456 end=complete
+```
+
+It gives the start time and duration, the JSON-RPC method (with the tool name for
+`tools/call`), an 8-character tag for the session (a hash: the session id itself is never
+logged), `open` sessions, the client's address as Cloudflare or the proxy reports it, its
+User-Agent, and how the reply ended: `complete`, `incomplete` (the client left first,
+normal for a closed event stream) or `error`. `GET /health` answers 200 and is not
+logged; the compose health check uses it.
+
+**Sessions.** A client on the 2025-11-25 protocol or earlier holds a session. The server
+drops one that has been idle (no request running, no event stream open) for 7 days, and
+the client then starts a new one; `LEGUMISTA_SESSION_IDLE_TIMEOUT` sets the seconds, and
+`none` keeps sessions until the client closes them or the server restarts. Clients on the
+2026-07-28 protocol hold no session. The server does not offer `subscriptions/listen`
+streams, because its tool list never changes while it runs; set
+`FASTMCP_ENABLE_SUBSCRIPTIONS_LISTEN=true` to offer them anyway.
 
 The compose service runs as an unprivileged user on a read-only root filesystem with
 every capability dropped. Its only writable paths are the catalog cache volume and two

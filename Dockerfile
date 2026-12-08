@@ -203,9 +203,8 @@ print('cache dir', s.cache_dir())"
 # default transport is stdio, which serves no HTTP endpoint, so a baked-in probe
 # would mark every stdio container unhealthy. For a long-running HTTP server pass
 # one at run time instead:
-#   --health-cmd 'curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8000/mcp
-#                  | grep -qE "^(200|400|406)$"'
-# (a live MCP endpoint answers a bare GET with 400/406; a dead one refuses.)
+#   --health-cmd 'curl -fsS -o /dev/null http://127.0.0.1:8000/health'
+# (the HTTP server answers GET /health with 200, and leaves it out of its request log.)
 EXPOSE 8000
 
 ENTRYPOINT ["legumista", "mcp"]

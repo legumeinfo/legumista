@@ -26,6 +26,9 @@ exactly one consumer, the MCP server. If you find a reference to `legumista rese
     `results.ToolOutput`, optional per-call `writes(args)` classifier).
   - `mcp_server.py` — the FastMCP bridge. Assembles every family's tools and serves them,
     sending failures with `isError: true`.
+  - `request_log.py` — HTTP only: the `[req]` line per request, replacing uvicorn's
+    access log. `mcp_server.http_options` installs it, with `GET /health` and the
+    session idle timeout (`LEGUMISTA_SESSION_IDLE_TIMEOUT`, default 7 days).
   - `results.py` — result conventions every tool uses: `fail`, `count_phrase`,
     `SourceSummary`.
   - `pubstatus.py` — DOI retraction and existence status (Crossref, then doi.org).
@@ -183,8 +186,8 @@ parameter descriptions, and tool output.
 - **Tests:** `python -m pytest -q` (suite in `tests/`). Every test is offline, and
   `tests/conftest.py` enforces it: a test that opens a TCP connection or resolves a
   hostname fails.
-- **CI:** `.github/workflows/ci.yml` runs the tests on Python 3.11 and 3.12, against
-  FastMCP 3.x and 4.x, with a DSCensor checkout, for every push and pull request. Keep
+- **CI:** `.github/workflows/ci.yml` runs the tests on Python 3.11 and 3.12, with FastMCP
+  4.2.7 or later (4.x), with a DSCensor checkout, for every push and pull request. Keep
   them green.
 - **Evaluations:** `evals/` measures answer quality with a real model (see
   `evals/README.md`). It is not part of the test suite.

@@ -11,6 +11,7 @@ import asyncio
 import io
 import ipaddress
 import json
+import logging
 import os
 import re
 import shutil
@@ -428,6 +429,9 @@ def _fetch_pdf_text(doi: str, url: str, max_pages, start_page=1):
                                     "different DOI.")
     try:
         from pypdf import PdfReader
+        # pypdf logs a warning for each font it cannot fully decode (hundreds a day on a
+        # busy server); the text is extracted regardless, so only its errors are kept.
+        logging.getLogger("pypdf").setLevel(logging.ERROR)
     except ModuleNotFoundError:
         return None, url, 0, 0, "error: needs the 'pypdf' package (pip install pypdf)"
     try:

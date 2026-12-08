@@ -67,13 +67,12 @@ services:
 
     # The image deliberately ships no HEALTHCHECK, because its default transport is stdio
     # and a baked-in HTTP probe would mark every stdio container unhealthy. Here the
-    # transport is known to be http, so the probe belongs. A live MCP endpoint answers a
-    # bare GET with 400/406 rather than 200 — all three mean "listening".
+    # transport is known to be http, so the probe belongs. It calls /health, which the
+    # request log skips; probing /mcp itself would log a line every 30 s.
     healthcheck:
       test:
         - CMD-SHELL
-        - curl -fsS -o /dev/null -w "%{http_code}" http://127.0.0.1:8000/mcp
-          | grep -qE "^(200|400|406)$$"
+        - curl -fsS -o /dev/null http://127.0.0.1:8000/health
       interval: 30s
       timeout: 5s
       start_period: 15s

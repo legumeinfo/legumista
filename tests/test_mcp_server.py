@@ -179,3 +179,28 @@ def test_report_data_issue_is_served_only_with_the_flag_and_an_app(monkeypatch):
     monkeypatch.setattr(tools_report, "_app_configured", lambda: True)
     assert "report_data_issue" not in _hints(allow_report=False)
     assert "report_data_issue" in _hints(allow_report=True)
+
+
+def test_listen_streams_are_off_unless_the_environment_asks(monkeypatch):
+    """fastmcp 4.2.5 holds a `subscriptions/listen` stream open per 2026-07-28 client by
+    default. legumista never changes its tool list, so it turns them off and tells clients
+    listChanged=false; FASTMCP_ENABLE_SUBSCRIPTIONS_LISTEN still overrides."""
+    import fastmcp
+    from fastmcp import Client
+    from legumista_agent.mcp_server import build_server
+
+    monkeypatch.setattr(fastmcp.settings, "enable_subscriptions_listen", True)
+    monkeypatch.delenv("FASTMCP_ENABLE_SUBSCRIPTIONS_LISTEN", raising=False)
+
+    async def caps():
+        async with Client(build_server()) as c:          # negotiates 2026-07-28
+            assert c.protocol_version == "2026-07-28"
+            return c.server_capabilities
+
+    off = _run(caps())
+    assert off.tools.list_changed is False and off.resources.subscribe is False
+
+    # fastmcp reads the variable once, at import: as in a fresh process that had it set.
+    monkeypatch.setenv("FASTMCP_ENABLE_SUBSCRIPTIONS_LISTEN", "true")
+    monkeypatch.setattr(fastmcp.settings, "enable_subscriptions_listen", True)
+    assert _run(caps()).tools.list_changed is True

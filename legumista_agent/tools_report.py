@@ -509,7 +509,9 @@ async def _ask_user(title, body):
             response_type=["File this issue", "Do not file"])
     except Exception:  # noqa: BLE001 - the dialog failed: fall back to the preview
         return None
-    return (type(result).__name__ == "AcceptedElicitation"
+    # By `action`, not class name: fastmcp 4 returns a generic `AcceptedElicitation[Any]`,
+    # whose name never matched, so a yes read as a no.
+    return (getattr(result, "action", None) == "accept"
             and getattr(result, "data", None) == "File this issue")
 
 
