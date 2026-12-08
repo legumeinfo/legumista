@@ -43,7 +43,7 @@ exactly one consumer, the MCP server. If you find a reference to `legumista rese
     non-public destinations on every connection, redirect hops included.
   - `genes.py` — gene selectors (`ids`, `region`, `family`, `translate_to`): a gene list
     by definition, resolved on every call; nothing is stored, so nothing needs a session.
-  - `tools_extract.py` (`extract_features`), `tools_browser.py` (`browser_link`, `gcv_link`),
+  - `tools_extract.py` (`extract_features`), `tools_browser.py` (`jbrowse_link`, `gcv_link`),
     `tools_report.py` (`report_data_issue`, served only with `--allow-report` and a
     GitHub App; it authenticates only as that App).
 - `legumista_assets/prompts/tools_native.md` — the tool-use doctrine served as the MCP

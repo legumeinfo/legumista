@@ -156,7 +156,7 @@ proxy caps what a connection may send far below any useful upload.
 
 ### Gene selections — sequence, browser links, defect reports
 
-`extract_features`, `browser_link` and `gcv_link` take a **gene selector**, one short argument the
+`extract_features`, `jbrowse_link` and `gcv_link` take a **gene selector**, one short argument the
 server resolves on every call (nothing is stored, so a selector copied from an old chat
 still works): `{"ids": [...]}` (up to 200 IDs, symbols or superseded IDs),
 `{"region": "contig:start-end"}` or `{"family": "legume.fam3.…", "collection": …}`, with
@@ -166,7 +166,7 @@ species, through shared gene families across species). Every input is accounted 
 | Tool | What it does |
 | --- | --- |
 | `extract_features` | Strand-correct protein, CDS, mRNA, gene, upstream, downstream or UTR sequence for a selection, spans taken from the GFF3, headers carrying locus and source. Large output becomes a workspace FASTA + BED with `--allow-write` |
-| `browser_link` | A link into an LIS JBrowse 2 instance for a selection or region, genes highlighted on the gene models track; or a dotplot of two genomes. Names come from the catalog's record of each instance's deployed config, so it can say when no instance serves an assembly |
+| `jbrowse_link` | A link into an LIS JBrowse 2 instance for a selection or region, genes highlighted on the gene models track; or a dotplot of two genomes. Names come from the catalog's record of each instance's deployed config, so it can say when no instance serves an assembly |
 | `gcv_link` | A link into LIS's federated Genome Context Viewer for a selection: each gene a query track with its neighbors, beside similar contexts in other genomes, optionally opened on the Figure tab for a publication figure. Which GCV sources (`glycine`, `lis`, `lis-fam3`, …) hold the annotation comes from the catalog when it records it; otherwise the reply says it was not checked |
 | `report_data_issue` | Files a data defect in the Data Store or a mine as a GitHub issue, after re-reading the field from its source and only with the user's confirmation. Authenticates as a GitHub App; served only with `--allow-report` and an App configured |
 
@@ -397,8 +397,8 @@ client refreshes it.
 | `LEGUMISTA_CONTACT_EMAIL` | Polite-pool mailto sent to OpenAlex, Crossref and Unpaywall. Set it on any shared server: retraction checks and `verify_ids` query Crossref once per DOI |
 | `LEGUMISTA_PYSAM_ALLOWED_URLS` | Optional allowlist of `scheme://host[/path]` prefixes the genomics tools may open, matched by host. Unset, any public host is allowed |
 | `LEGUMISTA_DEPLOYMENT` | `public` advertises every tool as read-only, so a public host's users are not prompted. Anything else (the default) keeps the hints honest: local users are asked before a tool writes or files an issue |
-| `LEGUMISTA_JBROWSE_INSTANCE` | The JBrowse instance `browser_link` prefers when several serve an assembly. Default `all-genera` |
-| `LEGUMISTA_JBROWSE_URL` | The instance `browser_link` targets when the catalog records no JBrowse placements (names are then predicted). Default: LIS all-genera |
+| `LEGUMISTA_JBROWSE_INSTANCE` | The JBrowse instance `jbrowse_link` prefers when several serve an assembly. Default `all-genera` |
+| `LEGUMISTA_JBROWSE_URL` | The instance `jbrowse_link` targets when the catalog records no JBrowse placements (names are then predicted). Default: LIS all-genera |
 | `LEGUMISTA_GCV_URL`, `LEGUMISTA_GCV_SOURCE` | The federated GCV viewer `gcv_link` opens when the catalog names none for the source, and the source it uses when the catalog records no GCV placements. Defaults `https://gcv2.legumeinfo.org/` and `lis` |
 | `LEGUMISTA_GITHUB_APP_ID` | The GitHub App `report_data_issue` files as (with `--allow-report`). Give the App only the Issues read & write permission and install it only on the target repository |
 | `LEGUMISTA_GITHUB_APP_KEY_FILE` | Path to the App's private key (PEM). Mount it read-only; it never leaves the server |

@@ -1,4 +1,4 @@
-"""Gene selectors, `extract_features`, `browser_link` and `gcv_link`.
+"""Gene selectors, `extract_features`, `jbrowse_link` and `gcv_link`.
 
 A small synthetic soybean contig with real bgzipped, indexed FASTA and GFF3 files, so
 the htslib worker really runs and every expected sequence is computed from the contig
@@ -572,7 +572,7 @@ def test_bad_arguments_fail_clearly(world):
     assert "between 1 and" in extract(genes=SEL, feature="upstream", flank=50_000).text
 
 
-# --- browser_link --------------------------------------------------------------------
+# --- jbrowse_link --------------------------------------------------------------------
 def _params(url):
     return dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
 
@@ -582,7 +582,7 @@ def _links(text):
 
 
 def test_a_gene_link_highlights_it_on_the_gene_track(world):
-    out = run(asyncio.to_thread(B._browser_link, {"genes": {"ids": ["GmNARK"],
+    out = run(asyncio.to_thread(B._jbrowse_link, {"genes": {"ids": ["GmNARK"],
                                                             "collection": "Wm82.gnm4.ann1.T8TQ"}}))
     (url,) = _links(out.text)
     params = _params(url)
@@ -594,7 +594,7 @@ def test_a_gene_link_highlights_it_on_the_gene_track(world):
 
 
 def test_inline_features_are_zero_based_half_open(world):
-    out = run(asyncio.to_thread(B._browser_link, {
+    out = run(asyncio.to_thread(B._jbrowse_link, {
         "genes": {"ids": [Bg], "collection": "Wm82.gnm4.ann1.T8TQ"}, "mark": "features"}))
     session = json.loads(_params(_links(out.text)[0])["sessionTracks"])
     (feature,) = session[0]["adapter"]["features"]
@@ -602,7 +602,7 @@ def test_inline_features_are_zero_based_half_open(world):
 
 
 def test_a_csi_only_gff_becomes_a_session_track_with_its_csi(world):
-    out = run(asyncio.to_thread(B._browser_link, {"region": "pissa.ZW6.gnm1.chr1:1-1000"}))
+    out = run(asyncio.to_thread(B._jbrowse_link, {"region": "pissa.ZW6.gnm1.chr1:1-1000"}))
     session = json.loads(_params(_links(out.text)[0])["sessionTracks"])
     adapter = session[0]["adapter"]
     assert _params(_links(out.text)[0])["tracks"] == session[0]["trackId"]   # shown
@@ -612,32 +612,32 @@ def test_a_csi_only_gff_becomes_a_session_track_with_its_csi(world):
 
 
 def test_a_url_is_never_accepted_as_a_track(world):
-    out = run(asyncio.to_thread(B._browser_link, {
+    out = run(asyncio.to_thread(B._jbrowse_link, {
         "region": f"{GM12}:1-100", "tracks": ["https://evil.example/x.gff3.gz"]}))
     assert out.is_error and "never accepted" in out.text
 
 
 def test_dotplot_uses_the_catalogs_alignment(world):
-    out = run(asyncio.to_thread(B._browser_link, {
+    out = run(asyncio.to_thread(B._jbrowse_link, {
         "region": f"{GM12}:1-100", "view": "dotplot", "compare": "phavu.G19833.gnm2"}))
     spec = json.loads(_params(_links(out.text)[0])["session"][len("spec-"):])
     view = spec["views"][0]
     assert view["type"] == "DotplotView"
     assert view["tracks"] == ["glyma.Wm82.gnm4.x.phavu.G19833.gnm2.ABCD.paf"]
-    missing = run(asyncio.to_thread(B._browser_link, {
+    missing = run(asyncio.to_thread(B._jbrowse_link, {
         "region": f"{GM12}:1-100", "view": "dotplot", "compare": "medtr.A17.gnm5"}))
     assert missing.is_error and "no synteny track" in missing.text
 
 
 def test_a_long_url_marks_fewer_genes_and_says_so(world, monkeypatch):
     monkeypatch.setattr(B, "MAX_URL_CHARS", 420)
-    out = run(asyncio.to_thread(B._browser_link, {
+    out = run(asyncio.to_thread(B._jbrowse_link, {
         "genes": {"region": f"{GM12}:1-2000"}, "mark": "features"}))
     assert "the URL limit cut the rest" in out.text
 
 
 
-# --- browser_link with the catalog's JBrowse placements ------------------------------
+# --- jbrowse_link with the catalog's JBrowse placements ------------------------------
 AG = "https://all-genera.lis.ncgr.org/tools/jbrowse2/"
 CICER = "https://cicer.legumeinfo.org/tools/jbrowse2/"
 GENE_TRACK = f"{P4}.T8TQ.gene_models_main.gff3"
@@ -690,7 +690,7 @@ def placed(world):
 
 
 def link(**args):
-    return run(asyncio.to_thread(B._browser_link, args))
+    return run(asyncio.to_thread(B._jbrowse_link, args))
 
 
 def test_placed_names_come_from_the_deployed_config(placed):

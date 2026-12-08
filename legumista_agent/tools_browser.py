@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`browser_link` and `gcv_link` — links into LIS's hosted JBrowse 2 and GCV.
+"""`jbrowse_link` and `gcv_link` — links into LIS's hosted JBrowse 2 and GCV.
 
 Builds a URL and nothing else: it writes nothing, serves nothing, fetches no sequence.
 LIS assembly names are genome prefixes (`glyma.Wm82.gnm4`) and contig names carry the
@@ -295,7 +295,7 @@ def _dotplot_url(base, assembly, other, track_id):
 
 
 # --- the tool -------------------------------------------------------------------------
-def _browser_link(args):  # noqa: C901 - one branch per input form and view
+def _jbrowse_link(args):  # noqa: C901 - one branch per input form and view
     ctl = controller()
     mark = (args.get("mark") or "highlight").strip().lower()
     view = (args.get("view") or "linear").strip().lower()
@@ -449,7 +449,7 @@ def _gcv_sources(ctl):
 
 
 def _gcv_viewer(meta, legacy):
-    """(viewer URL, display name) for a source: the catalog's, as browser_link takes
+    """(viewer URL, display name) for a source: the catalog's, as jbrowse_link takes
     each JBrowse instance's URL from it, else GCV_URL. A pre-federation record's URLs
     are per-instance paths that no longer open a view, so they are never used."""
     meta = meta or {}
@@ -659,14 +659,14 @@ def browser_tools() -> list:
 
     async def run(args):
         import asyncio
-        return await asyncio.to_thread(_browser_link, args)
+        return await asyncio.to_thread(_jbrowse_link, args)
 
     async def run_gcv(args):
         import asyncio
         return await asyncio.to_thread(_gcv_link, args)
 
     return [Tool(
-        name="browser_link",
+        name="jbrowse_link",
         description=(
             "A link that opens genes or a region in an LIS JBrowse 2 instance (gene "
             "models, genes highlighted or as their own track), or a dotplot of two "

@@ -153,7 +153,7 @@ def test_a_local_deployment_advertises_write_capable_tools_honestly(monkeypatch)
     for name in ("samtools", "bcftools", "tabix_index", "extract_features",
                  "report_data_issue"):
         assert hints[name] is False, name
-    assert hints["browser_link"] is True and hints["lis_gene"] is True
+    assert hints["jbrowse_link"] is True and hints["lis_gene"] is True
 
 
 def test_a_public_deployment_advertises_every_tool_read_only(monkeypatch):

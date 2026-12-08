@@ -86,9 +86,10 @@ def test_instructions_name_only_tools_that_exist():
     """Instructions that name a renamed or removed tool send the model to a dead end."""
     import re
     served = _served_tool_names()
-    prefixes = ("lis_", "mine_", "ncbi_", "tabix_", "fasta_", "extract_", "browser_",
-                "report_", "verify_", "paper_", "europepmc_", "openalex_", "read_", "web_",
-                "sra_")
+    # browser_ catches the old name of jbrowse_link.
+    prefixes = ("lis_", "mine_", "ncbi_", "tabix_", "fasta_", "extract_", "jbrowse_", "gcv_",
+                "browser_", "report_", "verify_", "paper_", "europepmc_", "openalex_",
+                "read_", "web_", "sra_")
     named = {w for w in re.findall(r"(?<![\w.-])([a-z]+_[a-z_]+)(?![\w(-])", _instructions())
              if w.startswith(prefixes) and not w.endswith("_")}
     unknown = sorted(w for w in named if w not in served
