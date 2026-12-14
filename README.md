@@ -6,7 +6,7 @@
 
 Legumista is an [MCP](https://modelcontextprotocol.io) server for legume genetics and genomics. It lets any AI agents, such as Claude and ChatGPT, look things up in:
 
-- the [Legume Information System (LIS) Data Store](https://data.legumeinfo.org):
+- the [Legume Information System (LIS) Datastore](https://data.legumeinfo.org):
   genomes, annotations, gene families, synteny, diversity and GWAS data;
 - the [LIS InterMine databases](https://mines.legumeinfo.org/): LegumeMine and the genus mines like GlycineMine;
 - the scholarly literature, through OpenAlex, Crossref and Europe PMC;
