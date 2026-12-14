@@ -6,7 +6,8 @@
 [LIS Data Store](https://data.legumeinfo.org) catalog, InterMine queries against the LIS
 mines, scholarly literature search and full-text read, NCBI datasets/EDirect, and a
 samtools/bcftools/tabix suite — to any MCP-speaking client. `legumista mcp` is the only
-command. See [`README.md`](README.md) for setup and the tool list.
+command. [`README.md`](README.md) covers connecting a client, [`docs/tools.md`](docs/tools.md)
+the tools, and [`docs/self-hosting.md`](docs/self-hosting.md) running and configuring a server.
 
 The repository used to also hold an agentic research pipeline (crawl → corpus → ideation)
 that drove these same tools from an internal loop. That is gone; the tools now have
